@@ -1,0 +1,64 @@
+name: Bug Report / バグ報告
+description: Report a bug or unexpected behavior in MosaIde / 不具合や予期しない動作を報告する
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug!
+        **Note**: If you are reporting a security vulnerability, please do **not** open a public issue. Instead, report it privately following [SECURITY.md](https://github.com/SilentMalachite/mosa_ide/blob/main/SECURITY.md).
+
+        バグのご報告ありがとうございます。
+        **ご注意**: セキュリティ脆弱性の報告は公開 Issue に投稿せず、[SECURITY.md](https://github.com/SilentMalachite/mosa_ide/blob/main/SECURITY.md) の手順に従って非公開でご連絡ください。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary / 問題の概要
+      description: Briefly describe what went wrong. / 発生した問題を簡潔に説明してください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce / 再現手順
+      description: Include the Prolog code in the editor, the query executed, and the steps to trigger the issue. / エディタ上の Prolog コード、実行したクエリ、再現手順をご記載ください。
+      placeholder: |
+        1. Open `/editor`
+        2. Enter code in `main.pl`:
+           ...
+        3. Execute query:
+           ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior / 期待される動作
+      description: What did you expect to happen? / 本来どのような動作を期待していましたか？
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior / 実際の動作・エラー出力
+      description: Describe what actually happened and paste any error output or logs (sanitize sensitive paths if needed). / 実際に発生した挙動や出力・ログを貼り付けてください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 実行環境
+      description: Provide versions of Elixir, Mosa Prolog, OS, and browser. / Elixir・Mosa Prolog・OS・ブラウザのバージョンをご記載ください。
+      placeholder: |
+        - Elixir (`elixir --version`):
+        - Mosa Prolog (`mosa --version`):
+        - OS:
+        - Browser:
+    validations:
+      required: true

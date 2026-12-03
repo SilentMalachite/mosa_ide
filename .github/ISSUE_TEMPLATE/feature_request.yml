@@ -1,0 +1,37 @@
+name: Feature Request / 機能要望
+description: Suggest a new feature or enhancement for MosaIde / 新機能や改善案を提案する
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing your idea!
+        Please check [ROADMAP.md](https://github.com/SilentMalachite/mosa_ide/blob/main/ROADMAP.md) first to see if it is already planned. Note that `MosaIde` is an independent Web IDE and does not require changes to the `mosa-prolog` core repository.
+
+        改善案・機能要望のご提案ありがとうございます。
+        既存の計画については先に [ROADMAP.md](https://github.com/SilentMalachite/mosa_ide/blob/main/ROADMAP.md) をご確認ください。なお、`MosaIde` は `mosa-prolog` 本体のリポジトリを変更せずに動作する独立した Web IDE です。
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem or Motivation / 解決したい課題・背景
+      description: What problem does this feature solve, or what workflow would it improve? / どのような課題を解決したいか、どの作業フローを改善したいか教えてください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 提案内容
+      description: Describe the UI, API, or behavior you envision. / 想定している UI、機能、挙動をご記載ください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Alternatives & Additional Context / 代替案・補足事項
+      description: Add any workarounds, mockups, or references if applicable. / 代替案や参考情報などがあればご記載ください。
+    validations:
+      required: false
