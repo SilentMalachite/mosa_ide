@@ -1,79 +1,104 @@
 # MosaIde
 
-[Mosa Prolog](https://github.com/SilentMalachite/mosa-prolog)（ISO/IEC 13211-1 準拠の Prolog 処理系）をバックエンドエンジンとして利用する、Phoenix / LiveView 製の **ローカル環境専用 Web IDE** です。データベースを使用しない軽量な構成で動作します。
+[English](README.md) | [日本語](README.ja.md)
 
-## 動作要件
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-- **Elixir**: 1.18 以降（Erlang/OTP 27 以降）
-- **Phoenix**: 1.8 以降
-- **Mosa Prolog**: `0.5.x`（ローカルに展開済みの `mosa` 実行ファイル）
+A **local-only Web IDE** built with Phoenix and LiveView for [Mosa Prolog](https://github.com/SilentMalachite/mosa-prolog) (an ISO/IEC 13211-1 compliant Prolog implementation). It runs without a database and provides a responsive browser-based editing and query execution environment backed by a local `mosa` binary.
 
-## `mosa` バイナリのパス設定
+## Features
 
-本アプリケーションは、以下の優先順でローカルの `mosa` 実行ファイルを解決します。
+- **Responsive Code Editor**: Powered by Monaco Editor (`live_monaco_editor`) with client-side editing, automatic `sessionStorage` persistence, and submit-only code synchronization (no per-keystroke WebSocket traffic).
+- **Persistent `mosa` Sessions**: Manages an isolated `mosa` REPL process and temporary workspace per browser tab via Elixir `Port` and `GenServer` (`MosaIde.Session`).
+- **Asynchronous Execution & Real-Time Output**: Loads (`consult`) editor code and executes Prolog queries asynchronously with full UTF-8 support (including Japanese atoms and predicates).
+- **Safe Interrupt & Recovery**: Provides a **Stop / Reset** button that immediately terminates infinite loops (`SIGKILL`) and restarts a clean `mosa` process, with automatic cleanup of OS processes and temporary directories when tabs close.
 
-1. 環境変数 `MOSA_BIN_PATH`（`mosa` 実行ファイルのフルパス、または `mosa` を含む `bin` ディレクトリパス）
-2. システムの `PATH` 環境変数（`System.find_executable("mosa")`）
+## Requirements
+
+- **Elixir**: 1.18 or later (Erlang/OTP 27 or later)
+- **Phoenix**: 1.8 or later
+- **Mosa Prolog**: `0.5.x` (local `mosa` executable)
+
+## Configuring the `mosa` Binary Path
+
+`MosaIde` resolves the local `mosa` executable in the following order:
+
+1. `MOSA_BIN_PATH` environment variable (either the full path to the `mosa` binary or the `bin` directory containing it)
+2. System `PATH` (`System.find_executable("mosa")`)
 
 ```sh
 export MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin"
 ```
 
-## セットアップと起動手順
+## Getting Started
 
-依存関係の取得とアセットのセットアップを行います。
+Install dependencies and set up frontend assets:
 
 ```sh
 mix setup
 ```
 
-開発サーバーを起動します。
+Start the local Phoenix server:
 
 ```sh
 MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix phx.server
 ```
 
-起動後、ブラウザから http://localhost:4000/editor （または http://localhost:4000 ）にアクセスしてください。
+Open http://localhost:4000/editor (or http://localhost:4000) in your browser.
 
-## セキュリティおよび運用上の前提（ローカル専用）
+## Security & Local-Only Design
 
-本アプリケーションは **個人のローカル環境での利用を前提としたローカル専用ツール** です。
+This application is designed **exclusively for personal, local development use**:
 
-- **ファイルアクセス権限**: `mosa` 処理系は起動ユーザー権限でホスト上のファイル入出力述語（`open/3` 等）を実行できます。
-- **認証・同時実行数制限なし**: ユーザー認証機能および同時セッション数の上限は設けていません（ブラウザタブ 1 つごとに `mosa` プロセスが 1 つ起動し、既定ヒープ上限は 256 MiB です）。
-- **ループバック限定バインド**: 上記の理由から、`dev` 環境・`prod` 環境（`config/runtime.exs`）ともに既定でローカルループバック（`127.0.0.1`）のみにバインドしています。インターネットや不特定多数がアクセスできるネットワークへは直接公開しないでください。
+- **Local File Access**: The `mosa` engine runs with the OS privileges of the user who starts the server and supports Prolog file I/O predicates (such as `open/3`).
+- **No Authentication or Session Limit**: There is no user authentication or global concurrency cap. Each open editor tab spawns one `mosa` process (default heap limit: 256 MiB).
+- **Loopback-Only Binding & Origin Check**: Both `dev` (`config/dev.exs`) and `prod` (`config/runtime.exs`) bind strictly to the loopback interface (`127.0.0.1`) and restrict WebSocket origins to `localhost` / `127.0.0.1`. Do not expose this server directly to untrusted networks.
 
-## テストと品質チェック
+For details and vulnerability reporting instructions, see [SECURITY.md](SECURITY.md).
 
-`mosa` 実行ファイルを指定して全テスト（実バイナリ結合テストを含む）を実行します。
+## Testing & Quality Checks
+
+Run the full test suite (including live `mosa` integration tests):
 
 ```sh
 MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
 ```
 
-`MOSA_BIN_PATH` が未設定かつ `PATH` 上にも `mosa` が存在しない環境（CI 等）では、`:requires_mosa` タグ付きの結合テストが自動的にスキップされ、純粋な単体テストのみが実行されます。
+When `mosa` is not available in `MOSA_BIN_PATH` or `PATH` (such as in CI environments), tests tagged with `:requires_mosa` are automatically skipped and all standalone unit/LiveView tests still run:
 
 ```sh
 mix test
 ```
 
-警告ゼロでのコンパイル確認およびコード整形チェックは以下のコマンドで行えます。
+Check compilation warnings and code formatting:
 
 ```sh
 mix compile --warnings-as-errors
 mix format --check-formatted
 ```
 
-## システム構成
+## Architecture
 
 ```text
-[ブラウザ] コードエディタ / クエリ入力 (LiveView + JS Hook)
-    ↕ WebSocket
-[Phoenix LiveView] UI 状態管理・結果表示
-    ↕ メッセージ送受信
-[MosaIde.Session (GenServer)] 出力境界判定・タイムアウト/強制停止・自動再起動
+[Browser] Monaco Editor + Query Form (LiveView + Colocated JS Hooks)
+    ↕ WebSocket (execute / reset events only; editing stays client-side)
+[Phoenix LiveView] MosaIdeWeb.EditorLive (UI state, async execution, output stream)
+    ↕ GenServer calls & monitors
+[MosaIde.Session (GenServer)] consult / query, sentinel framing, timeout & SIGKILL recovery
     ↕ Elixir Port (stdin / stdout) + MosaIde.QueryNormalizer
-[ローカルバイナリ] mosa (0.5.x 常駐 REPL)
+[Local Binary] mosa (0.5.x persistent REPL)
 ```
 
-段階的な実装計画については [ROADMAP.md](ROADMAP.md) を参照してください。
+## Documentation & Community
+
+- [Japanese README (日本語版 README)](README.ja.md)
+- [Implementation Roadmap](ROADMAP.md)
+- [Contributing Guide](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+
+## License
+
+Copyright 2026 Silent Malachite.
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
