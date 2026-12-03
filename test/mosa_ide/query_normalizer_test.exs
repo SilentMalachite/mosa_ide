@@ -109,4 +109,28 @@ defmodule MosaIde.QueryNormalizerTest do
       assert {:ok, "X = ."} = QueryNormalizer.normalize("X = .")
     end
   end
+
+  describe "複数ゴールの検出と非文末ピリオドの識別" do
+    test "文末ピリオドの後に 2 つ目のゴールが続く場合は {:error, :multiple_goals} を返す" do
+      assert {:error, :multiple_goals} = QueryNormalizer.normalize("X = 1. Y = 2.")
+      assert {:error, :multiple_goals} = QueryNormalizer.normalize("X = 1 ; X = 2. Y = 3.")
+      assert {:error, :multiple_goals} = QueryNormalizer.normalize("X = 1.\nY = 2")
+      assert {:error, :multiple_goals} = QueryNormalizer.normalize("X = 1.% コメント\nY = 2.")
+      assert {:error, :multiple_goals} = QueryNormalizer.normalize("X = 1./* コメント */Y = 2.")
+    end
+
+    test "小数・ドット関手・クォート内ピリオド・0'.・末尾コメントは単一ゴールとして扱う" do
+      assert {:ok, "X is 1.5 + 2.5."} = QueryNormalizer.normalize("X is 1.5 + 2.5")
+      assert {:ok, "X is 1.5 + 2.5."} = QueryNormalizer.normalize("X is 1.5 + 2.5.")
+      assert {:ok, "X = .(1, [2])."} = QueryNormalizer.normalize("X = .(1, [2])")
+      assert {:ok, "X = .(1, [2])."} = QueryNormalizer.normalize("X = .(1, [2]).")
+
+      assert {:ok, "X = 'a. b', Y = \"c. d\"."} =
+               QueryNormalizer.normalize("X = 'a. b', Y = \"c. d\".")
+
+      assert {:ok, "X is 0'., Y = 1."} = QueryNormalizer.normalize("X is 0'., Y = 1")
+      assert {:ok, "X = (+.), Y = (.+)."} = QueryNormalizer.normalize("X = (+.), Y = (.+)")
+      assert {:ok, "X = 1."} = QueryNormalizer.normalize("X = 1.   % trailing\n/* block */\n  ")
+    end
+  end
 end

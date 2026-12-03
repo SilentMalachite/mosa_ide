@@ -24,16 +24,18 @@
 ## Step 2: `mosa` 実行ブリッジの実装（Elixir単体）
 **目的**: Elixir の `Port` と `GenServer` を使い、`mosa` プロセスの起動・クエリ実行・結果取得・強制終了を安全に制御できるバックエンドを構築する。
 
-- **対象ファイル（3ファイル以内）**
+- **対象ファイル（各回3ファイル以内で分割実装）**
   1. `lib/mosa_ide/session.ex`
   2. `test/mosa_ide/session_test.exs`
+  3. `lib/mosa_ide/query_normalizer.ex`（レビュー対応で分離）
+  4. `test/mosa_ide/query_normalizer_test.exs`（レビュー対応で分離）
 - **主な作業**
   - [x] `Port.open/2` で `mosa` を常駐起動する `GenServer` を実装する
   - [x] クエリ文字列を送信し、出力（変数束縛やエラーメッセージ）を受け取る関数を実装する
   - [x] タイムアウト時や無限ループ時に `Port.close/1` で強制終了・再起動できる仕組みを実装する
   - [x] 基本クエリ（例: `X = hello.`）、日本語アトム（UTF-8）、異常終了時の復旧を検証する単体テストを作成する
 - **完了条件**
-  - `mix test test/mosa_ide/session_test.exs` が全件パスすること。
+  - `mix test test/mosa_ide/session_test.exs` および `mix test test/mosa_ide/query_normalizer_test.exs` が全件パスすること。
 
 ---
 

@@ -10,6 +10,7 @@ defmodule MosaIde.QueryNormalizer do
   - クォート外の空行・コメント単独行の除去
   - クォート内のエスケープされていない生改行の事前検出（`\` による継続行エスケープ `\\\n` は保持）
   - 閉じていないクォートおよび閉じていないブロックコメントの事前検出
+  - 1 回の入力に含まれる複数ゴール（文末ピリオド後に別のゴールが続く入力）の事前検出
   - 末尾の文末ピリオド（`.`）の有無判定と自動補完（末尾が graphic 記号トークンの場合は `" ."` を補完）
   """
 
@@ -18,6 +19,7 @@ defmodule MosaIde.QueryNormalizer do
           | :unterminated_quote
           | :unterminated_comment
           | :newline_in_quote
+          | :multiple_goals
 
   @typep scan_state ::
            :normal
@@ -35,18 +37,20 @@ defmodule MosaIde.QueryNormalizer do
            line_has_content?: boolean(),
            last_token: token_kind(),
            last_token_graphic?: boolean(),
+           completed_goal?: boolean(),
            prev_ident?: boolean(),
            prev_graphic?: boolean()
          }
 
   @doc """
-  Prolog クエリ文字列を正規化し、末尾ピリオド付きの文字列を返します。
+  Prolog クエリ文字列を正規化し、単一ゴールの末尾ピリオド付き文字列を返します。
 
   ## エラー
   - `{:error, :empty_query}` - 空白やコメントのみで有効なクエリが含まれない場合
   - `{:error, :unterminated_quote}` - シングルクォート・ダブルクォート・バッククォートが閉じていない場合
   - `{:error, :unterminated_comment}` - ブロックコメント `/* ... */` が閉じていない場合
   - `{:error, :newline_in_quote}` - クォート内に `\\` で継続されていない生改行が含まれる場合
+  - `{:error, :multiple_goals}` - 文末ピリオドの後に 2 つ目以降のゴールが含まれる場合
   """
   @spec normalize(String.t()) :: {:ok, String.t()} | {:error, error_reason()}
   def normalize(query_string) when is_binary(query_string) do
@@ -61,6 +65,7 @@ defmodule MosaIde.QueryNormalizer do
       line_has_content?: false,
       last_token: :none,
       last_token_graphic?: false,
+      completed_goal?: false,
       prev_ident?: false,
       prev_graphic?: false
     }
@@ -118,6 +123,22 @@ defmodule MosaIde.QueryNormalizer do
     }
 
     scan(rest, :normal, next_acc)
+  end
+
+  defp scan("\u3000" <> rest, :normal, acc) do
+    next_acc = %{
+      acc
+      | line: ["\u3000" | acc.line],
+        prev_ident?: false,
+        prev_graphic?: false
+    }
+
+    scan(rest, :normal, next_acc)
+  end
+
+  # 文末ピリオド確定後に空白・コメント以外のトークンが現れた場合は複数ゴールとして拒否する
+  defp scan(_non_empty, :normal, %{completed_goal?: true}) do
+    {:error, :multiple_goals}
   end
 
   # 文字コード記法（直前が識別子/数字でない単語境界の 0' のみ対象）
@@ -178,14 +199,16 @@ defmodule MosaIde.QueryNormalizer do
   end
 
   defp scan("." <> rest, :normal, acc) do
-    token_kind = if acc.prev_graphic?, do: :other, else: :period
+    full_stop? = not acc.prev_graphic? and follows_full_stop?(rest)
+    token_kind = if full_stop?, do: :period, else: :other
 
     next_acc = %{
       acc
       | line: ["." | acc.line],
         line_has_content?: true,
         last_token: token_kind,
-        last_token_graphic?: true,
+        last_token_graphic?: not full_stop?,
+        completed_goal?: full_stop?,
         prev_ident?: false,
         prev_graphic?: true
     }
@@ -415,6 +438,14 @@ defmodule MosaIde.QueryNormalizer do
       {:other, false} -> {:ok, cleaned <> "."}
     end
   end
+
+  # ISO Prolog の文末ピリオド（full-stop）条件: 直後が EOF・レイアウト文字・コメント開始のいずれか
+  defp follows_full_stop?(""), do: true
+  defp follows_full_stop?(<<ws, _::binary>>) when ws in [?\s, ?\t, ?\n], do: true
+  defp follows_full_stop?("\u3000" <> _), do: true
+  defp follows_full_stop?("%" <> _), do: true
+  defp follows_full_stop?("/*" <> _), do: true
+  defp follows_full_stop?(_other), do: false
 
   defp ident_char?(c)
        when c in ?0..?9 or c in ?A..?Z or c in ?a..?z or c == ?_ do

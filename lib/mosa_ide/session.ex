@@ -28,6 +28,8 @@ defmodule MosaIde.Session do
 
   use GenServer, restart: :temporary
 
+  require Logger
+
   alias MosaIde.{MosaBin, QueryNormalizer}
 
   @default_timeout 5_000
@@ -35,6 +37,7 @@ defmodule MosaIde.Session do
   @default_max_output_bytes 1_048_576
   @default_heap_max_mib 256
   @max_version_output_bytes 4_096
+  @max_prompt_output_bytes 4_096
   @default_lang "ja_JP.UTF-8"
   @initial_prompt "?- "
   @supported_version_regex ~r/^mosa 0\.5\.\d+/
@@ -82,15 +85,19 @@ defmodule MosaIde.Session do
   @doc """
   `MosaIde.Session` プロセスを起動します。
 
-  `mosa --version` の確認および初期プロンプト待機は `handle_continue/2` で行うため、
-  Supervisor 起動時のブロッキングを最小限に抑えます。
+  オプション検証・実行ファイル解決・作業ディレクトリ準備は `init/1` で同期的に行うため、
+  これらに失敗した場合は即座に `{:error, reason}` を返します。
+  一方、`mosa --version` の確認および初期プロンプト待機は `handle_continue/2` で非同期に行うため、
+  いったん `{:ok, pid}` を返した後に起動エラー（`{:unsupported_version, _}`, `:version_check_timeout`,
+  `:startup_timeout`, `:startup_output_overflow`, `{:startup_exited, _}`, `{:spawn_failed, _}` 等）で
+  プロセスが終了する場合があります。終了を検知する場合は `Process.monitor/1` を利用してください。
 
   ## オプション
   - `:name` - GenServer に登録する名前
   - `:mosa_bin` - `mosa` 実行ファイルまたはディレクトリパス（省略時は `MosaIde.MosaBin.resolve/0`）
   - `:lang` - サブプロセスへ渡す `LANG` 環境変数（既定 `"ja_JP.UTF-8"`）
   - `:timeout` - クエリの既定タイムアウト（正の整数ミリ秒、既定 `5_000`）
-  - `:startup_timeout` - 起動時の初期プロンプト待機タイムアウト（正の整数ミリ秒、既定 `3_000`）
+  - `:startup_timeout` - バージョン確認と初期プロンプト待機の合計タイムアウト（正の整数ミリ秒、既定 `3_000`）
   - `:max_output_bytes` - 1 クエリあたりの最大出力バイト数（正の整数、既定 `1_048_576`）
   - `:heap_max_mib` - `mosa --heap-max` に渡すヒープ上限 MiB（正の整数、既定 `256`）
   - `:work_dir` - `mosa` を実行する作業ディレクトリ（省略時は一時ディレクトリを自動作成し終了時に削除）
@@ -109,13 +116,17 @@ defmodule MosaIde.Session do
   @doc """
   常駐中の `mosa` プロセスに対して Prolog クエリを実行し、出力結果を返します。
 
-  `MosaIde.QueryNormalizer.normalize/1` によるコメント除去・未閉じ検証・ピリオド補完を行った後に実行します。
-  セッションがすでに停止している場合は呼び出し元をクラッシュさせず `{:error, :not_running}` を返します。
+  `MosaIde.QueryNormalizer.normalize/1` によるコメント除去・未閉じ検証・複数ゴール拒否・ピリオド補完を
+  行った後に実行します。セッションがすでに停止している場合は `{:error, :not_running}` を返します。
 
-  ## MVP における挙動上の仕様
-  - 1 回の呼び出しにつき 1 ゴールを想定しています。1 行に複数のゴール（例: `X = 1. Y = 2.`）を
-    渡した場合、結果本文の途中に REPL のプロンプト `?- ` が含まれることがあります。
+  ## MVP における挙動上の仕様と状態保持
+  - 1 回の呼び出しにつき 1 ゴールのみ受け付けます。文末ピリオドの後に 2 つ目以降のゴールがある場合は
+    送信前に `{:error, :multiple_goals}` を返します。
   - 選択点を持つ複数解クエリ（例: `X = 1 ; X = 2.`）では、最初の 1 解のみを返して探索を終了します。
+  - タイムアウト、未完了のまま出力上限を超過した暴走クエリ、またはプロセス異常終了が発生した場合は
+    `mosa` プロセスを再起動するため、`assertz/1` や読み込み等で定義したセッション内の状態は失われます。
+    なお、正常に完了してプロンプトへ戻ったクエリが出力上限を超過した場合は再起動せず状態を維持したまま
+    `{:error, :output_overflow}` を返します。
 
   ## オプション
   - `:timeout` - このクエリに対するタイムアウト（正の整数ミリ秒、または省略/`nil`）
@@ -208,8 +219,11 @@ defmodule MosaIde.Session do
 
   @impl true
   def handle_continue(:boot_mosa, state) do
-    with :ok <- verify_mosa_version(state.mosa_bin, state.startup_timeout),
-         {:ok, port, os_pid} <- open_mosa_port(state) do
+    # バージョン確認と初期プロンプト待機で単一のデッドラインを共有する
+    deadline = System.monotonic_time(:millisecond) + state.startup_timeout
+
+    with :ok <- verify_mosa_version(state.mosa_bin, deadline),
+         {:ok, port, os_pid} <- open_mosa_port(state, deadline) do
       {:noreply, %{state | port: port, os_pid: os_pid}}
     else
       {:error, reason} ->
@@ -298,17 +312,20 @@ defmodule MosaIde.Session do
 
     case match_sentinel_completion(buffer, current) do
       {:complete, body} ->
+        Process.cancel_timer(current.timer_ref)
+
         if byte_size(body) > state.max_output_bytes do
-          handle_output_overflow(current, state)
+          # プロンプト復帰（完了）済みのため mosa は再起動せずセッション状態を維持する
+          GenServer.reply(current.from, {:error, :output_overflow})
         else
-          Process.cancel_timer(current.timer_ref)
           GenServer.reply(current.from, {:ok, body})
-          {:noreply, %{state | current: nil}}
         end
+
+        {:noreply, %{state | current: nil}}
 
       :incomplete ->
         max_buffer_bytes =
-          state.max_output_bytes + byte_size(current.query) + byte_size(current.marker_cmd) + 64
+          state.max_output_bytes + byte_size(current.query) + byte_size(current.marker_cmd) + 128
 
         if byte_size(buffer) > max_buffer_bytes do
           handle_output_overflow(current, state)
@@ -368,11 +385,53 @@ defmodule MosaIde.Session do
     try do
       GenServer.call(server, request, :infinity)
     catch
-      :exit, _reason -> fallback
+      :exit, reason ->
+        maybe_log_unexpected_exit(request, reason)
+        fallback
     end
   end
 
-  # 出力上限超過時は実行中プロセスを強制停止してエラー返信し、新プロセスで復旧する
+  defp maybe_log_unexpected_exit(request, {inner_reason, {GenServer, :call, _args}}) do
+    if not expected_stop_reason?(inner_reason) do
+      Logger.warning(
+        "MosaIde.Session call #{inspect(request_tag(request))} exited unexpectedly: #{inspect(inner_reason)}"
+      )
+    end
+  end
+
+  defp maybe_log_unexpected_exit(request, reason) do
+    if not expected_stop_reason?(reason) do
+      Logger.warning(
+        "MosaIde.Session call #{inspect(request_tag(request))} exited unexpectedly: #{inspect(reason)}"
+      )
+    end
+  end
+
+  defp request_tag(request) when is_tuple(request) and tuple_size(request) > 0,
+    do: elem(request, 0)
+
+  defp request_tag(request), do: request
+
+  defp expected_stop_reason?(reason)
+       when reason in [
+              :noproc,
+              :normal,
+              :shutdown,
+              :startup_timeout,
+              :version_check_timeout,
+              :startup_output_overflow
+            ],
+       do: true
+
+  defp expected_stop_reason?({:shutdown, _}), do: true
+
+  defp expected_stop_reason?({tag, _})
+       when tag in [:unsupported_version, :startup_exited, :spawn_failed, :restart_failed],
+       do: true
+
+  defp expected_stop_reason?(_other), do: false
+
+  # 未完了のまま出力上限を超過した暴走時は強制停止してエラー返信し、新プロセスで復旧する
   defp handle_output_overflow(current, state) do
     Process.cancel_timer(current.timer_ref)
     force_stop_port(state.port, state.os_pid)
@@ -469,7 +528,7 @@ defmodule MosaIde.Session do
   end
 
   # 起動前に mosa --version を時間制限付きで実行し、想定外バージョンやハングを早期検出する
-  defp verify_mosa_version(mosa_bin, startup_timeout) do
+  defp verify_mosa_version(mosa_bin, deadline) do
     with {:ok, port} <-
            safe_open_port(mosa_bin, [
              :binary,
@@ -478,7 +537,6 @@ defmodule MosaIde.Session do
              args: ["--version"]
            ]) do
       os_pid = fetch_os_pid(port)
-      deadline = System.monotonic_time(:millisecond) + startup_timeout
       wait_version_output(port, os_pid, "", deadline)
     end
   end
@@ -517,14 +575,21 @@ defmodule MosaIde.Session do
     end
   end
 
+  defp open_mosa_port(%__MODULE__{startup_timeout: startup_timeout} = state) do
+    deadline = System.monotonic_time(:millisecond) + startup_timeout
+    open_mosa_port(state, deadline)
+  end
+
   # MOSA_TRANSCRIPT=1・--heap-max・作業ディレクトリ指定で mosa を起動し初期プロンプトまで待機する
-  defp open_mosa_port(%__MODULE__{
-         mosa_bin: mosa_bin,
-         lang: lang,
-         heap_max_mib: heap_max_mib,
-         work_dir: work_dir,
-         startup_timeout: startup_timeout
-       }) do
+  defp open_mosa_port(
+         %__MODULE__{
+           mosa_bin: mosa_bin,
+           lang: lang,
+           heap_max_mib: heap_max_mib,
+           work_dir: work_dir
+         },
+         deadline
+       ) do
     port_opts = [
       :binary,
       :exit_status,
@@ -539,13 +604,12 @@ defmodule MosaIde.Session do
 
     with {:ok, port} <- safe_open_port(mosa_bin, port_opts) do
       os_pid = fetch_os_pid(port)
-      deadline = System.monotonic_time(:millisecond) + startup_timeout
 
       case wait_initial_prompt(port, "", deadline) do
         :ok ->
           {:ok, port, os_pid}
 
-        {:error, :startup_timeout} = error ->
+        {:error, reason} = error when reason in [:startup_timeout, :startup_output_overflow] ->
           force_stop_port(port, os_pid)
           error
 
@@ -577,10 +641,15 @@ defmodule MosaIde.Session do
       {^port, {:data, chunk}} ->
         new_buffer = buffer <> chunk
 
-        if binary_ends_with?(new_buffer, @initial_prompt) do
-          :ok
-        else
-          wait_initial_prompt(port, new_buffer, deadline)
+        cond do
+          binary_ends_with?(new_buffer, @initial_prompt) ->
+            :ok
+
+          byte_size(new_buffer) > @max_prompt_output_bytes ->
+            {:error, :startup_output_overflow}
+
+          true ->
+            wait_initial_prompt(port, new_buffer, deadline)
         end
 
       {^port, {:exit_status, status}} ->

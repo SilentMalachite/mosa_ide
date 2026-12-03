@@ -2,6 +2,8 @@ defmodule MosaIde.SessionTest do
   # 各テストが独立した Session プロセスを起動するため非同期実行できる
   use ExUnit.Case, async: true
 
+  @moduletag :requires_mosa
+
   import ExUnit.CaptureLog
 
   alias MosaIde.{MosaBin, Session}
@@ -59,7 +61,7 @@ defmodule MosaIde.SessionTest do
       assert {:ok, "X = still_alive."} = Session.query(session, "X = still_alive.")
     end
 
-    test "コメント・0' 記法・未閉じクォート・改行・graphic 記号末尾を正しく処理できる" do
+    test "コメント・0' 記法・未閉じクォート・改行・graphic 記号末尾・複数ゴールを処理できる" do
       session = start_supervised!(Session)
 
       assert {:ok, "X = hello."} = Session.query(session, "X = hello % 行末コメント")
@@ -86,6 +88,7 @@ defmodule MosaIde.SessionTest do
       assert {:error, :unterminated_quote} = Session.query(session, "X = 'abc")
       assert {:error, :unterminated_comment} = Session.query(session, "X = 1 /* 未閉じ")
       assert {:error, :newline_in_quote} = Session.query(session, "X = 'a\nb'.")
+      assert {:error, :multiple_goals} = Session.query(session, "X = 1. Y = 2.")
     end
   end
 
@@ -212,7 +215,7 @@ defmodule MosaIde.SessionTest do
       assert {:ok, "X = long_ok."} = Session.query(long_session, "X = long_ok.")
     end
 
-    test "出力サイズ上限を超過した場合は強制停止・自動再起動し {:error, :output_overflow} を返す" do
+    test "未完了の暴走出力が上限を超過した場合は強制停止・自動再起動し {:error, :output_overflow} を返す" do
       session = start_supervised!({Session, max_output_bytes: 1_024}, id: :limited_session)
       pid_before = Session.os_pid(session)
       assert is_integer(pid_before)
@@ -226,6 +229,20 @@ defmodule MosaIde.SessionTest do
 
       assert wait_until(fn -> not os_process_alive?(pid_before) end)
       assert {:ok, "X = after_overflow."} = Session.query(session, "X = after_overflow.")
+    end
+
+    test "正常完了したクエリが出力上限を超過した場合は再起動せずセッション状態を保持する" do
+      session =
+        start_supervised!({Session, max_output_bytes: 200}, id: :complete_overflow_session)
+
+      assert {:ok, "true."} = Session.query(session, "assertz(keep_fact(preserved)).")
+      pid_before = Session.os_pid(session)
+
+      query = "write('#{String.duplicate("a", 210)}')."
+      assert {:error, :output_overflow} = Session.query(session, query)
+
+      assert Session.os_pid(session) == pid_before
+      assert {:ok, "X = preserved."} = Session.query(session, "keep_fact(X).")
     end
 
     test ":heap_max_mib でヒープ上限を制限できる" do
@@ -242,7 +259,7 @@ defmodule MosaIde.SessionTest do
       assert %{restart: :temporary} = Session.child_spec([])
     end
 
-    test "停止済みセッションに対する全公開 API 呼び出しでクラッシュせず安全な値を返す" do
+    test "停止済みセッションに対する全公開 API 呼び出しで警告を出さず安全な値を返す" do
       {:ok, session} = Session.start_link(startup_timeout: 15_000)
       assert :ok = Session.reset(session)
       refute Session.busy?(session)
@@ -253,12 +270,33 @@ defmodule MosaIde.SessionTest do
       assert :ok = Session.stop(session)
       assert_receive {:DOWN, ^ref, :process, ^session, :normal}
 
-      assert {:error, :not_running} = Session.query(session, "X = 1.")
-      assert {:error, :not_running} = Session.reset(session)
-      refute Session.busy?(session)
-      assert nil == Session.os_pid(session)
-      assert nil == Session.work_dir(session)
-      assert :ok = Session.stop(session)
+      log =
+        capture_log(fn ->
+          assert {:error, :not_running} = Session.query(session, "X = 1.")
+          assert {:error, :not_running} = Session.reset(session)
+          refute Session.busy?(session)
+          assert nil == Session.os_pid(session)
+          assert nil == Session.work_dir(session)
+          assert :ok = Session.stop(session)
+        end)
+
+      assert log == ""
+    end
+
+    test "想定外のクラッシュ理由による exit は安全にフォールバックしつつ警告ログを記録する" do
+      crashing_pid =
+        spawn(fn ->
+          receive do
+            {:"$gen_call", _from, _req} -> exit(:unexpected_internal_bug)
+          end
+        end)
+
+      log =
+        capture_log(fn ->
+          assert {:error, :not_running} = Session.query(crashing_pid, "X = 1.")
+        end)
+
+      assert log =~ "unexpected_internal_bug"
     end
 
     test "セッション専用の一時作業ディレクトリで実行され、終了時に削除される" do
@@ -337,6 +375,32 @@ defmodule MosaIde.SessionTest do
         ref = Process.monitor(pid)
 
         assert_receive {:DOWN, ^ref, :process, ^pid, :version_check_timeout}, 2_000
+      end)
+    end
+
+    test "初期プロンプトを出さずに大量出力するバイナリは :startup_output_overflow で強制停止する" do
+      tmp_dir = create_tmp_dir!()
+      noisy_bin = Path.join(tmp_dir, "noisy_mosa")
+
+      File.write!(noisy_bin, """
+      #!/bin/sh
+      if [ "$1" = "--version" ]; then
+        echo "mosa 0.5.2"
+        exit 0
+      fi
+      head -c 6000 /dev/zero | tr '\\0' 'a'
+      exec sleep 30
+      """)
+
+      File.chmod!(noisy_bin, 0o755)
+
+      Process.flag(:trap_exit, true)
+
+      capture_log(fn ->
+        {:ok, pid} = Session.start_link(mosa_bin: noisy_bin, startup_timeout: 5_000)
+        ref = Process.monitor(pid)
+
+        assert_receive {:DOWN, ^ref, :process, ^pid, :startup_output_overflow}, 2_000
       end)
     end
 
