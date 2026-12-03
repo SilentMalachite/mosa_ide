@@ -3,6 +3,8 @@
 
 @import "tailwindcss" source(none);
 @import "phoenix-colocated/mosa_ide/colocated.css";
+/* Monaco Editor 用のスタイルシートを読み込む */
+@import "../../deps/live_monaco_editor/priv/static/live_monaco_editor.min.css";
 @source "../css";
 @source "../js";
 @source "../../lib/mosa_ide_web";

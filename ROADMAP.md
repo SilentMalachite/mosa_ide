@@ -42,15 +42,15 @@
 ## Step 3: エディタ画面（LiveView）の単体表示
 **目的**: 文字入力の遅延がないコードエディタと、結果表示パネルを備えた1画面の UI を構築する。
 
-- **対象ファイル（3ファイル以内）**
-  1. `mix.exs`（`live_monaco_editor` の追加）
-  2. `lib/mosa_ide_web/live/editor_live.ex`（およびルーティング設定）
-  3. `test/mosa_ide_web/live/editor_live_test.exs`
+- **対象ファイル（各回3ファイル以内で分割実装）**
+  1. `mix.exs` / `assets/js/app.js` / `assets/css/app.css`（Step 3-1: `live_monaco_editor` 導入とアセット設定）
+  2. `lib/mosa_ide_web/router.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（Step 3-2: LiveView 画面・ルーティング・テスト）
+  3. `lib/mosa_ide_web/components/layouts/root.html.heex`（レビュー対応: `lang="ja"` 化）
 - **主な作業**
-  - [ ] `live_monaco_editor`（または CodeMirror 6 の JS Hook）を導入する
-  - [ ] 左側にコードエディタ、右側にクエリ入力欄と出力パネルを配置した LiveView を作成する
-  - [ ] Verified Routes (`~p"..."`) を使用してルートを定義する
-  - [ ] `Phoenix.LiveViewTest` で初期マウントと基本UI要素の表示をテストする
+  - [x] `live_monaco_editor`（または CodeMirror 6 の JS Hook）を導入する
+  - [x] 左側にコードエディタ、右側にクエリ入力欄と出力パネルを配置した LiveView を作成する
+  - [x] Verified Routes (`~p"..."`) を使用してルートを定義する
+  - [x] `Phoenix.LiveViewTest` で初期マウントと基本UI要素の表示をテストする
 - **完了条件**
   - ブラウザ上でエディタへの文字入力が遅延なく行え、`mix test` が全件パスすること。
 
