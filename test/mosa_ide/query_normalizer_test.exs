@@ -1,0 +1,112 @@
+defmodule MosaIde.QueryNormalizerTest do
+  use ExUnit.Case, async: true
+
+  alias MosaIde.QueryNormalizer
+
+  describe "基本クエリの正規化" do
+    test "ピリオドの有無・前後空白・CRLF・UTF-8 日本語アトムを正しく正規化する" do
+      assert {:ok, "X = hello."} = QueryNormalizer.normalize("X = hello.")
+      assert {:ok, "X = hello."} = QueryNormalizer.normalize("  X = hello  ")
+      assert {:ok, "X = 1,\nY = 2."} = QueryNormalizer.normalize("X = 1,\r\nY = 2")
+      assert {:ok, "X = こんにちは."} = QueryNormalizer.normalize("X = こんにちは")
+      assert {:error, :empty_query} = QueryNormalizer.normalize("")
+      assert {:error, :empty_query} = QueryNormalizer.normalize("   \n\t\r\n  ")
+    end
+  end
+
+  describe "行末コメントおよびブロックコメントの除去" do
+    test "クォート外の % 行末コメントを除去し、必要に応じてピリオドを補完する" do
+      assert {:ok, "X = hello."} = QueryNormalizer.normalize("X = hello % 行末コメント")
+      assert {:ok, "X = hello."} = QueryNormalizer.normalize("X = hello. % 同一行コメント")
+
+      multiline = "% 先頭コメント\nX = 1,\n% 途中コメント\nY = 2.\n% 末尾コメント"
+      assert {:ok, "X = 1,\nY = 2."} = QueryNormalizer.normalize(multiline)
+
+      assert {:error, :empty_query} = QueryNormalizer.normalize("% コメントのみ\n  % 2行目")
+    end
+
+    test "ブロックコメントを除去し、未閉じの場合は {:error, :unterminated_comment} を返す" do
+      assert {:ok, "X = hello."} =
+               QueryNormalizer.normalize("/* 先頭 */ X = hello /* 末尾 */")
+
+      multiline_block = "X = 1,\n/* 複数行の\nブロックコメント */\nY = 2"
+      assert {:ok, "X = 1,\nY = 2."} = QueryNormalizer.normalize(multiline_block)
+
+      assert {:error, :empty_query} = QueryNormalizer.normalize("/* コメントのみ\n2行目 */")
+      assert {:error, :unterminated_comment} = QueryNormalizer.normalize("X = 1 /* 未閉じ")
+    end
+  end
+
+  describe "クォート保護・改行検出・未閉じ検出" do
+    test "シングル・ダブル・バッククォート内の % や /* およびエスケープを保持する" do
+      assert {:ok, "X = '% keep /* */ \\' '' \\\\'."} =
+               QueryNormalizer.normalize("X = '% keep /* */ \\' '' \\\\'")
+
+      assert {:ok, "X = \"% keep /* */ \\\" \"\" \\\\\"."} =
+               QueryNormalizer.normalize("X = \"% keep /* */ \\\" \"\" \\\\\"")
+
+      assert {:ok, "X = `% keep /* */ \\` `` \\\\`."} =
+               QueryNormalizer.normalize("X = `% keep /* */ \\` `` \\\\`")
+    end
+
+    test "閉じていないクォートを送信前に {:error, :unterminated_quote} として検出する" do
+      assert {:error, :unterminated_quote} = QueryNormalizer.normalize("X = 'abc")
+      assert {:error, :unterminated_quote} = QueryNormalizer.normalize("X = \"abc")
+      assert {:error, :unterminated_quote} = QueryNormalizer.normalize("X = `abc")
+      assert {:error, :unterminated_quote} = QueryNormalizer.normalize("X = 'abc\\'")
+    end
+
+    test "クォート内の生改行を {:error, :newline_in_quote} として拒否し、継続行エスケープとクォート外空行を正しく扱う" do
+      assert {:error, :newline_in_quote} = QueryNormalizer.normalize("X = 'a\nb'.")
+      assert {:error, :newline_in_quote} = QueryNormalizer.normalize("X = 'a\n\nb'.")
+      assert {:error, :newline_in_quote} = QueryNormalizer.normalize("X = \"a\nb\".")
+      assert {:error, :newline_in_quote} = QueryNormalizer.normalize("X = `a\nb`.")
+      assert {:error, :newline_in_quote} = QueryNormalizer.normalize("X = 'a\\\\\nb'.")
+
+      # バックスラッシュによる継続行エスケープは保持する
+      assert {:ok, "X = 'a\\\nb'."} = QueryNormalizer.normalize("X = 'a\\\nb'")
+      assert {:ok, "X = \"a\\\nb\"."} = QueryNormalizer.normalize("X = \"a\\\nb\"")
+      assert {:ok, "X = `a\\\nb`."} = QueryNormalizer.normalize("X = `a\\\nb`")
+
+      # クォート外の空行は除去する
+      assert {:ok, "X = 1,\nY = 2."} =
+               QueryNormalizer.normalize("\n% lead\n\nX = 1,\n\nY = 2.\n\n")
+    end
+  end
+
+  describe "文字コード記法 0'・日本語識別子・graphic 記号末尾の境界ケース" do
+    test "0''', 0'\\', 0'\\\\, 0'%, 0'. を正しく扱い、英数字および日本語識別子末尾の 0' を誤認しない" do
+      assert {:ok, "X is 0'''."} = QueryNormalizer.normalize("X is 0'''")
+      assert {:ok, "X is 0'''."} = QueryNormalizer.normalize("X is 0'''.")
+      assert {:ok, "X is 0'\\'."} = QueryNormalizer.normalize("X is 0'\\'")
+      assert {:ok, "X is 0'\\\\."} = QueryNormalizer.normalize("X is 0'\\\\")
+      assert {:ok, "X is 0'%."} = QueryNormalizer.normalize("X is 0'%")
+      assert {:ok, "X is 0'.."} = QueryNormalizer.normalize("X is 0'.")
+      assert {:ok, "X is 0'.."} = QueryNormalizer.normalize("X is 0'..")
+
+      # 10 や日本語識別子の末尾の 0 と続く 'abc%' を文字コード記法と誤認しないこと
+      assert {:ok, "X = 10'abc%'."} = QueryNormalizer.normalize("X = 10'abc%'")
+      assert {:ok, "X = ぷろろぐ0, Y = 'abc'."} = QueryNormalizer.normalize("X = ぷろろぐ0, Y = 'abc'")
+      assert {:ok, "X = あ0'abc%'."} = QueryNormalizer.normalize("X = あ0'abc%' ")
+
+      # 全角括弧など非識別子直後の 0' は文字コード記法として扱うこと
+      assert {:ok, "X = （0'a）."} = QueryNormalizer.normalize("X = （0'a）")
+      assert {:ok, "X = （0'%）."} = QueryNormalizer.normalize("X = （0'%）")
+    end
+
+    test "末尾が graphic 記号トークンの場合は空白を挟んでピリオド補完し、二重補完しない" do
+      assert {:ok, "X = + ."} = QueryNormalizer.normalize("X = +")
+      assert {:ok, "X = +. ."} = QueryNormalizer.normalize("X = +.")
+      assert {:ok, "X = +. ."} = QueryNormalizer.normalize("X = +.   % コメント")
+      assert {:ok, "X = +. ."} = QueryNormalizer.normalize("X = +. .")
+      assert {:ok, "X = .+ ."} = QueryNormalizer.normalize("X = .+")
+    end
+
+    test "クォートされたピリオドや小数・単独ピリオドの末尾判定を正しく行う" do
+      assert {:ok, "X = '.'."} = QueryNormalizer.normalize("X = '.'")
+      assert {:ok, "X = 1.5."} = QueryNormalizer.normalize("X = 1.5")
+      assert {:ok, "X = 1.5."} = QueryNormalizer.normalize("X = 1.5.")
+      assert {:ok, "X = ."} = QueryNormalizer.normalize("X = .")
+    end
+  end
+end

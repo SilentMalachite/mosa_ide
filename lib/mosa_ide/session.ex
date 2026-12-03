@@ -2,25 +2,42 @@ defmodule MosaIde.Session do
   @moduledoc """
   Elixir の `Port` と `GenServer` を用いてローカルの `mosa` プロセスを常駐制御するモジュールです。
 
-  非 TTY パイプ経由でも対話 REPL モードを維持するため `MOSA_TRANSCRIPT=1` を付与して起動し、
-  クエリごとに一意なセンチネルマーカーを送信して出力境界を厳密に判定します。
-  タイムアウト、出力上限超過、異常終了時には不要な孤児プロセスを残さないよう制御したうえで再起動します。
+  ## 実行プロトコルと `MOSA_TRANSCRIPT=1` への依存
+  非 TTY パイプ経由でも対話 REPL モードを維持するため、Mosa マニュアル第 14 章で
+  テスト用途として定義されている環境変数 `MOSA_TRANSCRIPT=1` を付与して起動し、
+  クエリごとに一意なセンチネルマーカーを送信して出力境界を厳密に判定しています。
+  この出力形式への依存を安全に管理するため、起動時に `mosa --version` で
+  対応バージョン（`mosa 0.5.x`）であることを検証します。
 
   ## 標準入力待機述語の制限
   クエリ本体とセンチネルコマンドを同一の標準入力パイプへ連続送信する非対話実行方式のため、
   `read/1` や `get_char/1` 等の標準入力待機述語による対話入力には対応していません。
   これらの述語が入力待ちで待機し続ける場合は、クエリタイムアウトにより強制停止および自動再起動で復帰します。
+
+  ## ライフサイクル・作業ディレクトリ・VM 強制終了時の制約
+  LiveView ごとに動的に起動・終了される前提のため、`restart: :temporary` を既定としています。
+  `:work_dir` を省略した場合はセッション専用の一時ディレクトリを自動作成して
+  `mosa` の作業ディレクトリ（`:cd`）に割り当て、終了時に自動で削除します。
+
+  通常の停止や Supervisor のシャットダウン時は `terminate/2` により `mosa` へ `SIGKILL` を送って
+  確実に終了しますが、BEAM VM 自体が強制終了（`SIGKILL`・Ctrl+C 2 回・`:brutal_kill` 等）
+  された場合は `terminate/2` が呼ばれません。無限ループ中の `mosa` は標準入力の EOF だけでは
+  終了しないため、VM 強制終了時には OS プロセスが残存し得る点に注意してください
+  （ヒープ使用量は `--heap-max` により上限保護されます）。
   """
 
-  use GenServer
+  use GenServer, restart: :temporary
 
-  alias MosaIde.MosaBin
+  alias MosaIde.{MosaBin, QueryNormalizer}
 
   @default_timeout 5_000
   @default_startup_timeout 3_000
   @default_max_output_bytes 1_048_576
+  @default_heap_max_mib 256
+  @max_version_output_bytes 4_096
   @default_lang "ja_JP.UTF-8"
   @initial_prompt "?- "
+  @supported_version_regex ~r/^mosa 0\.5\.\d+/
 
   @type query_state :: %{
           seq: pos_integer(),
@@ -38,6 +55,9 @@ defmodule MosaIde.Session do
     :default_timeout,
     :startup_timeout,
     :max_output_bytes,
+    :heap_max_mib,
+    :work_dir,
+    :own_work_dir?,
     :port,
     :os_pid,
     seq: 0,
@@ -50,6 +70,9 @@ defmodule MosaIde.Session do
           default_timeout: pos_integer(),
           startup_timeout: pos_integer(),
           max_output_bytes: pos_integer(),
+          heap_max_mib: pos_integer(),
+          work_dir: String.t(),
+          own_work_dir?: boolean(),
           port: port() | nil,
           os_pid: non_neg_integer() | nil,
           seq: non_neg_integer(),
@@ -59,6 +82,9 @@ defmodule MosaIde.Session do
   @doc """
   `MosaIde.Session` プロセスを起動します。
 
+  `mosa --version` の確認および初期プロンプト待機は `handle_continue/2` で行うため、
+  Supervisor 起動時のブロッキングを最小限に抑えます。
+
   ## オプション
   - `:name` - GenServer に登録する名前
   - `:mosa_bin` - `mosa` 実行ファイルまたはディレクトリパス（省略時は `MosaIde.MosaBin.resolve/0`）
@@ -66,6 +92,8 @@ defmodule MosaIde.Session do
   - `:timeout` - クエリの既定タイムアウト（正の整数ミリ秒、既定 `5_000`）
   - `:startup_timeout` - 起動時の初期プロンプト待機タイムアウト（正の整数ミリ秒、既定 `3_000`）
   - `:max_output_bytes` - 1 クエリあたりの最大出力バイト数（正の整数、既定 `1_048_576`）
+  - `:heap_max_mib` - `mosa --heap-max` に渡すヒープ上限 MiB（正の整数、既定 `256`）
+  - `:work_dir` - `mosa` を実行する作業ディレクトリ（省略時は一時ディレクトリを自動作成し終了時に削除）
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -81,9 +109,13 @@ defmodule MosaIde.Session do
   @doc """
   常駐中の `mosa` プロセスに対して Prolog クエリを実行し、出力結果を返します。
 
-  クォート外の `%` 行末コメントおよび `/* ... */` ブロックコメントを取り除き、
-  末尾にピリオド `.` が無い場合は自動で補完します。
-  コメントや空白のみのクエリは `{:error, :empty_query}` を返します。
+  `MosaIde.QueryNormalizer.normalize/1` によるコメント除去・未閉じ検証・ピリオド補完を行った後に実行します。
+  セッションがすでに停止している場合は呼び出し元をクラッシュさせず `{:error, :not_running}` を返します。
+
+  ## MVP における挙動上の仕様
+  - 1 回の呼び出しにつき 1 ゴールを想定しています。1 行に複数のゴール（例: `X = 1. Y = 2.`）を
+    渡した場合、結果本文の途中に REPL のプロンプト `?- ` が含まれることがあります。
+  - 選択点を持つ複数解クエリ（例: `X = 1 ; X = 2.`）では、最初の 1 解のみを返して探索を終了します。
 
   ## オプション
   - `:timeout` - このクエリに対するタイムアウト（正の整数ミリ秒、または省略/`nil`）
@@ -91,8 +123,8 @@ defmodule MosaIde.Session do
   @spec query(GenServer.server(), String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def query(server, query_string, opts \\ []) when is_binary(query_string) and is_list(opts) do
     with {:ok, timeout} <- validate_query_timeout(Keyword.get(opts, :timeout)),
-         {:ok, normalized} <- normalize_query(query_string) do
-      GenServer.call(server, {:query, normalized, timeout}, :infinity)
+         {:ok, normalized} <- QueryNormalizer.normalize(query_string) do
+      safe_call(server, {:query, normalized, timeout}, {:error, :not_running})
     end
   end
 
@@ -100,31 +132,52 @@ defmodule MosaIde.Session do
   実行中の `mosa` プロセスを強制終了して再起動し、インタプリタ状態を初期化します。
 
   クエリ実行中に呼び出した場合、待機中の呼び出し元には `{:error, :reset}` が返ります。
+  セッションがすでに停止している場合は `{:error, :not_running}` を返します。
   """
   @spec reset(GenServer.server()) :: :ok | {:error, term()}
   def reset(server) do
-    GenServer.call(server, :reset, 10_000)
+    safe_call(server, :reset, {:error, :not_running})
   end
 
   @doc """
-  現在稼働中の `mosa` プロセスの OS PID を返します。
+  現在クエリを実行中であれば `true`、待機中または停止済みであれば `false` を返します。
+  """
+  @spec busy?(GenServer.server()) :: boolean()
+  def busy?(server) do
+    safe_call(server, :busy?, false)
+  end
+
+  @doc """
+  現在稼働中の `mosa` プロセスの OS PID を返します。停止済みの場合は `nil` を返します。
   """
   @spec os_pid(GenServer.server()) :: non_neg_integer() | nil
   def os_pid(server) do
-    GenServer.call(server, :os_pid)
+    safe_call(server, :os_pid, nil)
   end
 
   @doc """
-  セッションを正常終了します。
+  `mosa` プロセスに割り当てられている作業ディレクトリパスを返します。停止済みの場合は `nil` を返します。
+  """
+  @spec work_dir(GenServer.server()) :: String.t() | nil
+  def work_dir(server) do
+    safe_call(server, :work_dir, nil)
+  end
+
+  @doc """
+  セッションを正常終了します。すでに停止している場合も `:ok` を返します。
   """
   @spec stop(GenServer.server()) :: :ok
   def stop(server) do
-    GenServer.stop(server, :normal)
+    try do
+      GenServer.stop(server, :normal, :infinity)
+    catch
+      :exit, _reason -> :ok
+    end
   end
 
   @impl true
   def init(opts) do
-    # Supervisor / ExUnit 終了時に確実に terminate/2 を呼んで孤児プロセスを防ぐ
+    # Supervisor / ExUnit 終了時に確実に terminate/2 を呼んで孤児プロセスと一時ディレクトリを片付ける
     Process.flag(:trap_exit, true)
 
     with {:ok, lang} <- validate_lang(Keyword.get(opts, :lang, @default_lang)),
@@ -133,20 +186,34 @@ defmodule MosaIde.Session do
            fetch_pos_integer(opts, :startup_timeout, @default_startup_timeout),
          {:ok, max_output_bytes} <-
            fetch_pos_integer(opts, :max_output_bytes, @default_max_output_bytes),
+         {:ok, heap_max_mib} <- fetch_pos_integer(opts, :heap_max_mib, @default_heap_max_mib),
          {:ok, mosa_bin} <- resolve_mosa_bin(opts),
-         {:ok, port, os_pid} <- open_mosa_port(mosa_bin, lang, startup_timeout) do
-      {:ok,
-       %__MODULE__{
-         mosa_bin: mosa_bin,
-         lang: lang,
-         default_timeout: default_timeout,
-         startup_timeout: startup_timeout,
-         max_output_bytes: max_output_bytes,
-         port: port,
-         os_pid: os_pid
-       }}
+         {:ok, work_dir, own_work_dir?} <- prepare_work_dir(opts) do
+      state = %__MODULE__{
+        mosa_bin: mosa_bin,
+        lang: lang,
+        default_timeout: default_timeout,
+        startup_timeout: startup_timeout,
+        max_output_bytes: max_output_bytes,
+        heap_max_mib: heap_max_mib,
+        work_dir: work_dir,
+        own_work_dir?: own_work_dir?
+      }
+
+      {:ok, state, {:continue, :boot_mosa}}
     else
       {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_continue(:boot_mosa, state) do
+    with :ok <- verify_mosa_version(state.mosa_bin, state.startup_timeout),
+         {:ok, port, os_pid} <- open_mosa_port(state) do
+      {:noreply, %{state | port: port, os_pid: os_pid}}
+    else
+      {:error, reason} ->
+        {:stop, reason, state}
     end
   end
 
@@ -171,20 +238,27 @@ defmodule MosaIde.Session do
     # 複数解で選択点待ちになっても `\n` で打ち切ってからセンチネルを実行させる
     payload = "#{query}\n\n#{marker_cmd}\n"
 
-    Port.command(state.port, payload)
-    timer_ref = Process.send_after(self(), {:query_timeout, next_seq}, effective_timeout)
+    case send_port_command(state.port, payload) do
+      :ok ->
+        timer_ref = Process.send_after(self(), {:query_timeout, next_seq}, effective_timeout)
 
-    current = %{
-      seq: next_seq,
-      from: from,
-      query: query,
-      marker: marker,
-      marker_cmd: marker_cmd,
-      buffer: "",
-      timer_ref: timer_ref
-    }
+        current = %{
+          seq: next_seq,
+          from: from,
+          query: query,
+          marker: marker,
+          marker_cmd: marker_cmd,
+          buffer: "",
+          timer_ref: timer_ref
+        }
 
-    {:noreply, %{state | seq: next_seq, current: current}}
+        {:noreply, %{state | seq: next_seq, current: current}}
+
+      {:error, :not_running} ->
+        # 直前のポート終了と競合した場合は呼び出し元を落とさずエラーを返し、即座に再起動する
+        safe_close_port(state.port)
+        restart_mosa_reply(state, {:error, :not_running})
+    end
   end
 
   def handle_call(:reset, _from, state) do
@@ -194,19 +268,19 @@ defmodule MosaIde.Session do
     end
 
     force_stop_port(state.port, state.os_pid)
+    restart_mosa_reply(state, :ok)
+  end
 
-    case open_mosa_port(state.mosa_bin, state.lang, state.startup_timeout) do
-      {:ok, new_port, new_os_pid} ->
-        {:reply, :ok, %{state | port: new_port, os_pid: new_os_pid, current: nil}}
-
-      {:error, reason} ->
-        {:stop, {:restart_failed, reason}, {:error, reason},
-         %{state | port: nil, os_pid: nil, current: nil}}
-    end
+  def handle_call(:busy?, _from, state) do
+    {:reply, not is_nil(state.current), state}
   end
 
   def handle_call(:os_pid, _from, state) do
     {:reply, state.os_pid, state}
+  end
+
+  def handle_call(:work_dir, _from, state) do
+    {:reply, state.work_dir, state}
   end
 
   @impl true
@@ -281,7 +355,21 @@ defmodule MosaIde.Session do
     end
 
     force_stop_port(state.port, state.os_pid)
+
+    if state.own_work_dir? and is_binary(state.work_dir) do
+      File.rm_rf(state.work_dir)
+    end
+
     :ok
+  end
+
+  # セッション停止時や終了競合時に呼び出し元を巻き込まないための GenServer.call ラッパー
+  defp safe_call(server, request, fallback) do
+    try do
+      GenServer.call(server, request, :infinity)
+    catch
+      :exit, _reason -> fallback
+    end
   end
 
   # 出力上限超過時は実行中プロセスを強制停止してエラー返信し、新プロセスで復旧する
@@ -293,7 +381,7 @@ defmodule MosaIde.Session do
   end
 
   defp restart_mosa_noreply(state) do
-    case open_mosa_port(state.mosa_bin, state.lang, state.startup_timeout) do
+    case open_mosa_port(state) do
       {:ok, new_port, new_os_pid} ->
         {:noreply, %{state | port: new_port, os_pid: new_os_pid, current: nil}}
 
@@ -301,6 +389,33 @@ defmodule MosaIde.Session do
         {:stop, {:restart_failed, reason}, %{state | port: nil, os_pid: nil, current: nil}}
     end
   end
+
+  defp restart_mosa_reply(state, reply_value) do
+    case open_mosa_port(state) do
+      {:ok, new_port, new_os_pid} ->
+        {:reply, reply_value, %{state | port: new_port, os_pid: new_os_pid, current: nil}}
+
+      {:error, reason} ->
+        reply = if reply_value == :ok, do: {:error, reason}, else: reply_value
+
+        {:stop, {:restart_failed, reason}, reply, %{state | port: nil, os_pid: nil, current: nil}}
+    end
+  end
+
+  defp send_port_command(port, payload) when is_port(port) do
+    if Port.info(port) != nil do
+      try do
+        Port.command(port, payload)
+        :ok
+      rescue
+        ArgumentError -> {:error, :not_running}
+      end
+    else
+      {:error, :not_running}
+    end
+  end
+
+  defp send_port_command(_port, _payload), do: {:error, :not_running}
 
   defp validate_query_timeout(nil), do: {:ok, nil}
   defp validate_query_timeout(t) when is_integer(t) and t > 0, do: {:ok, t}
@@ -316,152 +431,6 @@ defmodule MosaIde.Session do
     end
   end
 
-  # クエリ文字列の改行正規化、コメント除去、空白行除外、末尾ピリオド補完を行う
-  # MOSA_TRANSCRIPT=1 は空行やコメント単独行でもプロンプトを再出力するため送信前に除去する
-  defp normalize_query(query_string) do
-    cleaned =
-      query_string
-      |> String.replace("\r\n", "\n")
-      |> strip_prolog_comments()
-      |> String.split("\n")
-      |> Enum.reject(&(String.trim(&1) == ""))
-      |> Enum.join("\n")
-      |> String.trim()
-
-    cond do
-      cleaned == "" ->
-        {:error, :empty_query}
-
-      String.ends_with?(cleaned, ".") ->
-        {:ok, cleaned}
-
-      true ->
-        {:ok, cleaned <> "."}
-    end
-  end
-
-  defp strip_prolog_comments(binary) do
-    binary
-    |> scan_prolog(:normal, [])
-    |> Enum.reverse()
-    |> IO.iodata_to_binary()
-  end
-
-  defp scan_prolog("", _state, acc), do: acc
-
-  # クォート外・コメント外
-  defp scan_prolog("/*" <> rest, :normal, acc) do
-    scan_prolog(rest, :block_comment, [" " | acc])
-  end
-
-  defp scan_prolog("%" <> rest, :normal, acc) do
-    scan_prolog(rest, :line_comment, acc)
-  end
-
-  defp scan_prolog(<<"0'\\", c::utf8, rest::binary>>, :normal, acc) do
-    scan_prolog(rest, :normal, [<<"0'\\", c::utf8>> | acc])
-  end
-
-  defp scan_prolog(<<"0'", c::utf8, rest::binary>>, :normal, acc) do
-    scan_prolog(rest, :normal, [<<"0'", c::utf8>> | acc])
-  end
-
-  defp scan_prolog("0'" <> rest, :normal, acc) do
-    scan_prolog(rest, :normal, ["0'" | acc])
-  end
-
-  defp scan_prolog("'" <> rest, :normal, acc) do
-    scan_prolog(rest, :single_quote, ["'" | acc])
-  end
-
-  defp scan_prolog("\"" <> rest, :normal, acc) do
-    scan_prolog(rest, :double_quote, ["\"" | acc])
-  end
-
-  defp scan_prolog(<<c::utf8, rest::binary>>, :normal, acc) do
-    scan_prolog(rest, :normal, [<<c::utf8>> | acc])
-  end
-
-  defp scan_prolog(<<byte, rest::binary>>, :normal, acc) do
-    scan_prolog(rest, :normal, [<<byte>> | acc])
-  end
-
-  # シングルクォート内（\\, \', '' エスケープを保持）
-  defp scan_prolog("\\\\" <> rest, :single_quote, acc) do
-    scan_prolog(rest, :single_quote, ["\\\\" | acc])
-  end
-
-  defp scan_prolog("\\'" <> rest, :single_quote, acc) do
-    scan_prolog(rest, :single_quote, ["\\'" | acc])
-  end
-
-  defp scan_prolog("''" <> rest, :single_quote, acc) do
-    scan_prolog(rest, :single_quote, ["''" | acc])
-  end
-
-  defp scan_prolog("'" <> rest, :single_quote, acc) do
-    scan_prolog(rest, :normal, ["'" | acc])
-  end
-
-  defp scan_prolog(<<c::utf8, rest::binary>>, :single_quote, acc) do
-    scan_prolog(rest, :single_quote, [<<c::utf8>> | acc])
-  end
-
-  defp scan_prolog(<<byte, rest::binary>>, :single_quote, acc) do
-    scan_prolog(rest, :single_quote, [<<byte>> | acc])
-  end
-
-  # ダブルクォート内（\\, \", "" エスケープを保持）
-  defp scan_prolog("\\\\" <> rest, :double_quote, acc) do
-    scan_prolog(rest, :double_quote, ["\\\\" | acc])
-  end
-
-  defp scan_prolog("\\\"" <> rest, :double_quote, acc) do
-    scan_prolog(rest, :double_quote, ["\\\"" | acc])
-  end
-
-  defp scan_prolog("\"\"" <> rest, :double_quote, acc) do
-    scan_prolog(rest, :double_quote, ["\"\"" | acc])
-  end
-
-  defp scan_prolog("\"" <> rest, :double_quote, acc) do
-    scan_prolog(rest, :normal, ["\"" | acc])
-  end
-
-  defp scan_prolog(<<c::utf8, rest::binary>>, :double_quote, acc) do
-    scan_prolog(rest, :double_quote, [<<c::utf8>> | acc])
-  end
-
-  defp scan_prolog(<<byte, rest::binary>>, :double_quote, acc) do
-    scan_prolog(rest, :double_quote, [<<byte>> | acc])
-  end
-
-  # ブロックコメント内（開始時に " " を出力済みのため */ まで読み飛ばす）
-  defp scan_prolog("*/" <> rest, :block_comment, acc) do
-    scan_prolog(rest, :normal, acc)
-  end
-
-  defp scan_prolog(<<_c::utf8, rest::binary>>, :block_comment, acc) do
-    scan_prolog(rest, :block_comment, acc)
-  end
-
-  defp scan_prolog(<<_byte, rest::binary>>, :block_comment, acc) do
-    scan_prolog(rest, :block_comment, acc)
-  end
-
-  # 行末コメント内（改行は残して行境界を保つ）
-  defp scan_prolog("\n" <> rest, :line_comment, acc) do
-    scan_prolog(rest, :normal, ["\n" | acc])
-  end
-
-  defp scan_prolog(<<_c::utf8, rest::binary>>, :line_comment, acc) do
-    scan_prolog(rest, :line_comment, acc)
-  end
-
-  defp scan_prolog(<<_byte, rest::binary>>, :line_comment, acc) do
-    scan_prolog(rest, :line_comment, acc)
-  end
-
   defp resolve_mosa_bin(opts) do
     case Keyword.get(opts, :mosa_bin) do
       nil -> MosaBin.resolve()
@@ -470,39 +439,134 @@ defmodule MosaIde.Session do
     end
   end
 
-  # MOSA_TRANSCRIPT=1 で mosa を起動し、最初の "?- " プロンプトまで待機する
-  defp open_mosa_port(mosa_bin, lang, startup_timeout) do
-    port =
-      Port.open({:spawn_executable, mosa_bin}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        args: [],
-        env: [
-          {~c"MOSA_TRANSCRIPT", ~c"1"},
-          {~c"LANG", String.to_charlist(lang)}
-        ]
-      ])
+  # セッション専用の作業ディレクトリを準備する（明示指定時は既存ディレクトリを検証するのみ）
+  defp prepare_work_dir(opts) do
+    case Keyword.get(opts, :work_dir) do
+      nil ->
+        dir =
+          Path.join(
+            System.tmp_dir!(),
+            "mosa_ide_session_#{System.unique_integer([:positive, :monotonic])}"
+          )
 
-    os_pid =
-      case Port.info(port, :os_pid) do
-        {:os_pid, pid} -> pid
-        _ -> nil
-      end
+        case File.mkdir_p(dir) do
+          :ok -> {:ok, dir, true}
+          {:error, reason} -> {:error, {:work_dir_error, reason}}
+        end
 
-    deadline = System.monotonic_time(:millisecond) + startup_timeout
+      dir when is_binary(dir) and dir != "" ->
+        expanded = Path.expand(dir)
 
-    case wait_initial_prompt(port, "", deadline) do
-      :ok ->
-        {:ok, port, os_pid}
+        if File.dir?(expanded) do
+          {:ok, expanded, false}
+        else
+          {:error, {:invalid_work_dir, expanded}}
+        end
 
-      {:error, :startup_timeout} = error ->
-        force_stop_port(port, os_pid)
-        error
+      _other ->
+        {:error, :invalid_options}
+    end
+  end
 
-      {:error, _reason} = error ->
+  # 起動前に mosa --version を時間制限付きで実行し、想定外バージョンやハングを早期検出する
+  defp verify_mosa_version(mosa_bin, startup_timeout) do
+    with {:ok, port} <-
+           safe_open_port(mosa_bin, [
+             :binary,
+             :exit_status,
+             :stderr_to_stdout,
+             args: ["--version"]
+           ]) do
+      os_pid = fetch_os_pid(port)
+      deadline = System.monotonic_time(:millisecond) + startup_timeout
+      wait_version_output(port, os_pid, "", deadline)
+    end
+  end
+
+  defp wait_version_output(port, os_pid, buffer, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^port, {:data, chunk}} ->
+        new_buffer = buffer <> chunk
+
+        if byte_size(new_buffer) > @max_version_output_bytes do
+          force_stop_port(port, os_pid)
+          {:error, {:unsupported_version, :output_too_large}}
+        else
+          wait_version_output(port, os_pid, new_buffer, deadline)
+        end
+
+      {^port, {:exit_status, 0}} ->
         safe_close_port(port)
-        error
+        trimmed = String.trim(buffer)
+
+        if Regex.match?(@supported_version_regex, trimmed) do
+          :ok
+        else
+          {:error, {:unsupported_version, trimmed}}
+        end
+
+      {^port, {:exit_status, status}} ->
+        safe_close_port(port)
+        {:error, {:unsupported_version, {status, String.trim(buffer)}}}
+    after
+      remaining ->
+        force_stop_port(port, os_pid)
+        {:error, :version_check_timeout}
+    end
+  end
+
+  # MOSA_TRANSCRIPT=1・--heap-max・作業ディレクトリ指定で mosa を起動し初期プロンプトまで待機する
+  defp open_mosa_port(%__MODULE__{
+         mosa_bin: mosa_bin,
+         lang: lang,
+         heap_max_mib: heap_max_mib,
+         work_dir: work_dir,
+         startup_timeout: startup_timeout
+       }) do
+    port_opts = [
+      :binary,
+      :exit_status,
+      :stderr_to_stdout,
+      cd: String.to_charlist(work_dir),
+      args: ["--heap-max", Integer.to_string(heap_max_mib)],
+      env: [
+        {~c"MOSA_TRANSCRIPT", ~c"1"},
+        {~c"LANG", String.to_charlist(lang)}
+      ]
+    ]
+
+    with {:ok, port} <- safe_open_port(mosa_bin, port_opts) do
+      os_pid = fetch_os_pid(port)
+      deadline = System.monotonic_time(:millisecond) + startup_timeout
+
+      case wait_initial_prompt(port, "", deadline) do
+        :ok ->
+          {:ok, port, os_pid}
+
+        {:error, :startup_timeout} = error ->
+          force_stop_port(port, os_pid)
+          error
+
+        {:error, _reason} = error ->
+          safe_close_port(port)
+          error
+      end
+    end
+  end
+
+  defp safe_open_port(executable, port_opts) do
+    {:ok, Port.open({:spawn_executable, executable}, port_opts)}
+  rescue
+    e in ErlangError -> {:error, {:spawn_failed, e.original}}
+    e in ArgumentError -> {:error, {:spawn_failed, e.message}}
+  end
+
+  defp fetch_os_pid(port) do
+    case Port.info(port, :os_pid) do
+      {:os_pid, pid} -> pid
+      _ -> nil
     end
   end
 
