@@ -432,6 +432,112 @@ defmodule MosaIde.SessionTest do
     end
   end
 
+  describe "非リンク起動（start/1・:owner 監視）と consult/3" do
+    test "start/1 で :owner を指定した場合、オーナー強制終了（:kill）時に自律停止して mosa と作業ディレクトリを片付ける" do
+      assert {:error, :invalid_options} = Session.start(owner: :invalid_owner)
+
+      owner =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      on_exit(fn ->
+        if Process.alive?(owner), do: Process.exit(owner, :kill)
+      end)
+
+      assert {:ok, session} = Session.start(owner: owner)
+
+      on_exit(fn ->
+        Session.stop(session)
+      end)
+
+      session_ref = Process.monitor(session)
+
+      assert {:ok, "X = alive."} = Session.query(session, "X = alive.")
+      os_pid = Session.os_pid(session)
+      work_dir = Session.work_dir(session)
+      assert is_integer(os_pid)
+      assert File.dir?(work_dir)
+
+      # オーナーを :kill で強制終了しても :owner 監視により Session と外部プロセスが確実に終了すること
+      Process.exit(owner, :kill)
+
+      assert_receive {:DOWN, ^session_ref, :process, ^session, :normal}, 2_000
+      assert wait_until(fn -> not os_process_alive?(os_pid) end)
+      assert wait_until(fn -> not File.exists?(work_dir) end)
+    end
+
+    test "consult/3 でディレクティブ出力（改行あり・なし）・述語置換・空コードによる旧述語削除を正しく処理できる" do
+      session = start_supervised!(Session)
+
+      # 末尾改行なしの :- write/1 ディレクティブ出力も正しく切り出せること
+      assert {:ok, "inline_ok"} = Session.consult(session, ":- write(inline_ok).\np(1).\n")
+      assert {:ok, "X = 1."} = Session.query(session, "p(X).")
+
+      # 末尾改行ありのディレクティブ出力と述語の上書きが反映されること
+      assert {:ok, "line_ok"} = Session.consult(session, ":- write(line_ok), nl.\np(2).\n")
+      assert {:ok, "X = 2."} = Session.query(session, "p(X).")
+
+      # 空コードの再読み込みで main.pl 由来の旧述語が消去されること
+      assert {:ok, ""} = Session.consult(session, "")
+      assert {:ok, out} = Session.query(session, "p(X).")
+      assert out =~ "existence_error"
+    end
+
+    test "consult/3 の入力検証・読み込み失敗・読み込み中タイムアウト復旧・reset 時の main.pl 削除が動作する" do
+      session = start_supervised!(Session)
+      work_dir = Session.work_dir(session)
+      main_pl = Path.join(work_dir, "main.pl")
+
+      assert {:error, :invalid_utf8} = Session.consult(session, <<0xFF, 0xFE>>)
+      assert {:error, :invalid_source} = Session.consult(session, "a(1).\0")
+      assert {:error, :invalid_timeout} = Session.consult(session, "a(1).\n", timeout: 0)
+
+      assert {:error, {:consult_failed, syntax_msg}} = Session.consult(session, "broken(1\n")
+      assert syntax_msg != ""
+
+      assert {:error, {:consult_failed, fail_msg}} = Session.consult(session, ":- fail.\n")
+      assert fail_msg != ""
+
+      # 読み込み時の無限ループディレクティブでもタイムアウトにより強制終了・再起動できること
+      pid_before = Session.os_pid(session)
+
+      assert {:error, :timeout} =
+               Session.consult(session, ":- repeat, fail.\n", timeout: 300)
+
+      pid_after = Session.os_pid(session)
+      assert is_integer(pid_after)
+      assert pid_after != pid_before
+      assert wait_until(fn -> not os_process_alive?(pid_before) end)
+
+      assert {:ok, "X = after_consult_timeout."} =
+               Session.query(session, "X = after_consult_timeout.")
+
+      # reset/1 実行後は作業ディレクトリ内の main.pl が削除されていること
+      assert {:ok, ""} = Session.consult(session, "keep(1).\n")
+      assert File.exists?(main_pl)
+      assert :ok = Session.reset(session)
+      refute File.exists?(main_pl)
+    end
+
+    test "外部 :work_dir 指定時は consult/3 を拒否し、reset/1 でも既存の main.pl を上書き・削除しない" do
+      tmp_dir = create_tmp_dir!()
+      existing_main = Path.join(tmp_dir, "main.pl")
+      original_content = "existing_user_fact(keep).\n"
+      File.write!(existing_main, original_content)
+
+      session = start_supervised!({Session, work_dir: tmp_dir})
+
+      assert {:error, :external_work_dir} = Session.consult(session, "overwrite(bad).\n")
+      assert File.read!(existing_main) == original_content
+
+      assert :ok = Session.reset(session)
+      assert File.read!(existing_main) == original_content
+    end
+  end
+
   defp create_tmp_dir! do
     tmp_dir =
       Path.join(

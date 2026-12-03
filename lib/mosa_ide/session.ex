@@ -41,11 +41,15 @@ defmodule MosaIde.Session do
   @default_lang "ja_JP.UTF-8"
   @initial_prompt "?- "
   @supported_version_regex ~r/^mosa 0\.5\.\d+/
+  @consult_filename "main.pl"
+
+  @type command_kind :: :query | :consult
 
   @type query_state :: %{
           seq: pos_integer(),
           from: GenServer.from(),
           query: String.t(),
+          kind: command_kind(),
           marker: String.t(),
           marker_cmd: String.t(),
           buffer: binary(),
@@ -63,6 +67,7 @@ defmodule MosaIde.Session do
     :own_work_dir?,
     :port,
     :os_pid,
+    :owner_ref,
     seq: 0,
     current: nil
   ]
@@ -78,12 +83,13 @@ defmodule MosaIde.Session do
           own_work_dir?: boolean(),
           port: port() | nil,
           os_pid: non_neg_integer() | nil,
+          owner_ref: reference() | nil,
           seq: non_neg_integer(),
           current: query_state() | nil
         }
 
   @doc """
-  `MosaIde.Session` プロセスを起動します。
+  `MosaIde.Session` プロセスをリンク付きで起動します。
 
   オプション検証・実行ファイル解決・作業ディレクトリ準備は `init/1` で同期的に行うため、
   これらに失敗した場合は即座に `{:error, reason}` を返します。
@@ -94,6 +100,7 @@ defmodule MosaIde.Session do
 
   ## オプション
   - `:name` - GenServer に登録する名前
+  - `:owner` - セッションを所有するプロセスの PID（指定すると監視し、オーナー終了時に自動停止）
   - `:mosa_bin` - `mosa` 実行ファイルまたはディレクトリパス（省略時は `MosaIde.MosaBin.resolve/0`）
   - `:lang` - サブプロセスへ渡す `LANG` 環境変数（既定 `"ja_JP.UTF-8"`）
   - `:timeout` - クエリの既定タイムアウト（正の整数ミリ秒、既定 `5_000`）
@@ -110,6 +117,23 @@ defmodule MosaIde.Session do
 
       _ ->
         GenServer.start_link(__MODULE__, opts)
+    end
+  end
+
+  @doc """
+  `MosaIde.Session` プロセスを呼び出し元とリンクせずに起動します。
+
+  LiveView など `trap_exit` を有効にしない親プロセスからセッションを管理する場合に利用します。
+  `:owner` オプションに呼び出し元 PID を渡すことで、オーナー終了時にも自動停止できます。
+  """
+  @spec start(keyword()) :: GenServer.on_start()
+  def start(opts \\ []) do
+    case Keyword.fetch(opts, :name) do
+      {:ok, name} when not is_nil(name) ->
+        GenServer.start(__MODULE__, opts, name: name)
+
+      _ ->
+        GenServer.start(__MODULE__, opts)
     end
   end
 
@@ -136,6 +160,27 @@ defmodule MosaIde.Session do
     with {:ok, timeout} <- validate_query_timeout(Keyword.get(opts, :timeout)),
          {:ok, normalized} <- QueryNormalizer.normalize(query_string) do
       safe_call(server, {:query, normalized, timeout}, {:error, :not_running})
+    end
+  end
+
+  @doc """
+  Prolog ソースコードをセッションの作業ディレクトリへ書き出し、`mosa` に読み込み（`consult`）ます。
+
+  同一ファイル名（`main.pl`）へ書き出して `consult/1` を実行するため、定義済み述語の上書きや
+  削除された述語の反映を含めてセッション上のプログラムが最新状態へ更新されます。
+  構文エラー等で読み込みに失敗した場合は `{:error, {:consult_failed, message}}` を返します。
+
+  なお、`:work_dir` を明示指定したセッションでは外部ディレクトリ上の既存ファイル保護のため
+  `{:error, :external_work_dir}` を返します。
+
+  ## オプション
+  - `:timeout` - この読み込み処理に対するタイムアウト（正の整数ミリ秒、または省略/`nil`）
+  """
+  @spec consult(GenServer.server(), String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  def consult(server, source_code, opts \\ []) when is_binary(source_code) and is_list(opts) do
+    with {:ok, timeout} <- validate_query_timeout(Keyword.get(opts, :timeout)),
+         :ok <- validate_source_code(source_code) do
+      safe_call(server, {:consult, source_code, timeout}, {:error, :not_running})
     end
   end
 
@@ -198,8 +243,11 @@ defmodule MosaIde.Session do
          {:ok, max_output_bytes} <-
            fetch_pos_integer(opts, :max_output_bytes, @default_max_output_bytes),
          {:ok, heap_max_mib} <- fetch_pos_integer(opts, :heap_max_mib, @default_heap_max_mib),
+         {:ok, owner} <- validate_owner(Keyword.get(opts, :owner)),
          {:ok, mosa_bin} <- resolve_mosa_bin(opts),
          {:ok, work_dir, own_work_dir?} <- prepare_work_dir(opts) do
+      owner_ref = if is_pid(owner), do: Process.monitor(owner), else: nil
+
       state = %__MODULE__{
         mosa_bin: mosa_bin,
         lang: lang,
@@ -208,7 +256,8 @@ defmodule MosaIde.Session do
         max_output_bytes: max_output_bytes,
         heap_max_mib: heap_max_mib,
         work_dir: work_dir,
-        own_work_dir?: own_work_dir?
+        own_work_dir?: own_work_dir?,
+        owner_ref: owner_ref
       }
 
       {:ok, state, {:continue, :boot_mosa}}
@@ -237,41 +286,30 @@ defmodule MosaIde.Session do
     {:reply, {:error, :busy}, state}
   end
 
+  def handle_call({:consult, _source_code, _timeout}, _from, %{current: current} = state)
+      when not is_nil(current) do
+    {:reply, {:error, :busy}, state}
+  end
+
   def handle_call({:query, query, timeout_opt}, from, state) do
-    effective_timeout =
-      if is_integer(timeout_opt) and timeout_opt > 0 do
-        timeout_opt
-      else
-        state.default_timeout
-      end
+    dispatch_command(state, from, query, timeout_opt, :query)
+  end
 
-    next_seq = state.seq + 1
-    marker = "__MOSA_IDE_SENTINEL_#{next_seq}__"
-    marker_cmd = "write(user_output, '#{marker}'), nl(user_output), flush_output(user_output)."
+  def handle_call({:consult, _source_code, _timeout_opt}, _from, %{own_work_dir?: false} = state) do
+    {:reply, {:error, :external_work_dir}, state}
+  end
 
-    # 複数解で選択点待ちになっても `\n` で打ち切ってからセンチネルを実行させる
-    payload = "#{query}\n\n#{marker_cmd}\n"
+  def handle_call({:consult, source_code, timeout_opt}, from, state) do
+    path = Path.join(state.work_dir, @consult_filename)
 
-    case send_port_command(state.port, payload) do
+    case File.write(path, source_code) do
       :ok ->
-        timer_ref = Process.send_after(self(), {:query_timeout, next_seq}, effective_timeout)
+        # トップレベル単体の consult/1 として実行し、再読み込み時の述語置換制約を避ける
+        consult_cmd = "consult('#{@consult_filename}')."
+        dispatch_command(state, from, consult_cmd, timeout_opt, :consult)
 
-        current = %{
-          seq: next_seq,
-          from: from,
-          query: query,
-          marker: marker,
-          marker_cmd: marker_cmd,
-          buffer: "",
-          timer_ref: timer_ref
-        }
-
-        {:noreply, %{state | seq: next_seq, current: current}}
-
-      {:error, :not_running} ->
-        # 直前のポート終了と競合した場合は呼び出し元を落とさずエラーを返し、即座に再起動する
-        safe_close_port(state.port)
-        restart_mosa_reply(state, {:error, :not_running})
+      {:error, reason} ->
+        {:reply, {:error, {:write_failed, reason}}, state}
     end
   end
 
@@ -279,6 +317,10 @@ defmodule MosaIde.Session do
     if state.current do
       Process.cancel_timer(state.current.timer_ref)
       GenServer.reply(state.current.from, {:error, :reset})
+    end
+
+    if state.own_work_dir? do
+      _ = File.rm(Path.join(state.work_dir, @consult_filename))
     end
 
     force_stop_port(state.port, state.os_pid)
@@ -318,7 +360,7 @@ defmodule MosaIde.Session do
           # プロンプト復帰（完了）済みのため mosa は再起動せずセッション状態を維持する
           GenServer.reply(current.from, {:error, :output_overflow})
         else
-          GenServer.reply(current.from, {:ok, body})
+          GenServer.reply(current.from, format_command_reply(current.kind, body))
         end
 
         {:noreply, %{state | current: nil}}
@@ -361,12 +403,21 @@ defmodule MosaIde.Session do
     restart_mosa_noreply(state)
   end
 
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{owner_ref: ref} = state)
+      when is_reference(ref) do
+    {:stop, :normal, state}
+  end
+
   def handle_info(_other, state) do
     {:noreply, state}
   end
 
   @impl true
   def terminate(_reason, state) do
+    if is_reference(state.owner_ref) do
+      Process.demonitor(state.owner_ref, [:flush])
+    end
+
     if state.current do
       Process.cancel_timer(state.current.timer_ref)
     end
@@ -461,6 +512,80 @@ defmodule MosaIde.Session do
     end
   end
 
+  defp dispatch_command(state, from, command, timeout_opt, kind) do
+    effective_timeout =
+      if is_integer(timeout_opt) and timeout_opt > 0 do
+        timeout_opt
+      else
+        state.default_timeout
+      end
+
+    next_seq = state.seq + 1
+    marker = "__MOSA_IDE_SENTINEL_#{next_seq}__"
+    marker_cmd = "write(user_output, '#{marker}'), nl(user_output), flush_output(user_output)."
+
+    # 複数解で選択点待ちになっても `\n` で打ち切ってからセンチネルを実行させる
+    payload = "#{command}\n\n#{marker_cmd}\n"
+
+    case send_port_command(state.port, payload) do
+      :ok ->
+        timer_ref = Process.send_after(self(), {:query_timeout, next_seq}, effective_timeout)
+
+        current = %{
+          seq: next_seq,
+          from: from,
+          query: command,
+          kind: kind,
+          marker: marker,
+          marker_cmd: marker_cmd,
+          buffer: "",
+          timer_ref: timer_ref
+        }
+
+        {:noreply, %{state | seq: next_seq, current: current}}
+
+      {:error, :not_running} ->
+        # 直前のポート終了と競合した場合は呼び出し元を落とさずエラーを返し、即座に再起動する
+        safe_close_port(state.port)
+        restart_mosa_reply(state, {:error, :not_running})
+    end
+  end
+
+  defp format_command_reply(:query, body), do: {:ok, body}
+
+  defp format_command_reply(:consult, body) do
+    cond do
+      body == "true." ->
+        {:ok, ""}
+
+      String.ends_with?(body, "\ntrue.") ->
+        prefix_len = byte_size(body) - byte_size("\ntrue.")
+        output = body |> binary_part(0, prefix_len) |> String.trim_trailing("\n")
+        {:ok, output}
+
+      String.ends_with?(body, "true.") ->
+        prefix_len = byte_size(body) - byte_size("true.")
+        {:ok, binary_part(body, 0, prefix_len)}
+
+      body == "false." ->
+        {:error, {:consult_failed, "コードの読み込みに失敗しました。"}}
+
+      String.ends_with?(body, "\nfalse.") ->
+        prefix_len = byte_size(body) - byte_size("\nfalse.")
+        {:error, {:consult_failed, non_empty_consult_error(binary_part(body, 0, prefix_len))}}
+
+      true ->
+        {:error, {:consult_failed, non_empty_consult_error(body)}}
+    end
+  end
+
+  defp non_empty_consult_error(text) do
+    case String.trim(text) do
+      "" -> "コードの読み込みに失敗しました。"
+      message -> message
+    end
+  end
+
   defp send_port_command(port, payload) when is_port(port) do
     if Port.info(port) != nil do
       try do
@@ -479,6 +604,18 @@ defmodule MosaIde.Session do
   defp validate_query_timeout(nil), do: {:ok, nil}
   defp validate_query_timeout(t) when is_integer(t) and t > 0, do: {:ok, t}
   defp validate_query_timeout(_invalid), do: {:error, :invalid_timeout}
+
+  defp validate_source_code(source_code) do
+    cond do
+      not String.valid?(source_code) -> {:error, :invalid_utf8}
+      String.contains?(source_code, <<0>>) -> {:error, :invalid_source}
+      true -> :ok
+    end
+  end
+
+  defp validate_owner(nil), do: {:ok, nil}
+  defp validate_owner(pid) when is_pid(pid), do: {:ok, pid}
+  defp validate_owner(_invalid), do: {:error, :invalid_options}
 
   defp validate_lang(lang) when is_binary(lang), do: {:ok, lang}
   defp validate_lang(_invalid), do: {:error, :invalid_options}

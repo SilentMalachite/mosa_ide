@@ -7,10 +7,9 @@ import Config
 # watchers to your application. For example, we can use it
 # to bundle .js and .css sources.
 config :mosa_ide, MosaIdeWeb.Endpoint,
-  # Binding to loopback ipv4 address prevents access from other machines.
-  # Change to `ip: {0, 0, 0, 0}` to allow access from other machines.
+  # ローカルループバックからのアクセスのみ許可し、外部オリジンからの WebSocket 接続を入口で遮断する
   http: [ip: {127, 0, 0, 1}],
-  check_origin: false,
+  check_origin: ["//localhost", "//127.0.0.1"],
   code_reloader: true,
   debug_errors: true,
   secret_key_base: "7RM2MTllxF9hHce+fVXUJFjngget5hBCD5pNCbL4a6Vz6fFWB2+HRCHLZTP0gIck",

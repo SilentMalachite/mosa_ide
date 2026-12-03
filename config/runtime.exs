@@ -20,8 +20,9 @@ if System.get_env("PHX_SERVER") do
   config :mosa_ide, MosaIdeWeb.Endpoint, server: true
 end
 
-config :mosa_ide, MosaIdeWeb.Endpoint,
-  http: [port: String.to_integer(System.get_env("PORT", "4000"))]
+port = String.to_integer(System.get_env("PORT", "4000"))
+
+config :mosa_ide, MosaIdeWeb.Endpoint, http: [port: port]
 
 if config_env() == :dev do
   # Reload browser tabs when matching files change.
@@ -53,18 +54,20 @@ if config_env() == :prod do
       You can generate one by calling: mix phx.gen.secret
       """
 
-  host = System.get_env("PHX_HOST") || "example.com"
+  host = System.get_env("PHX_HOST") || "localhost"
 
   config :mosa_ide, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 
   config :mosa_ide, MosaIdeWeb.Endpoint,
-    url: [host: host, port: 443, scheme: "https"],
+    url: [host: host, port: port, scheme: "http"],
+    # localhost と 127.0.0.1 の双方からの接続を許可しつつ、外部オリジンからの WebSocket 接続を遮断する
+    check_origin: Enum.uniq(["//localhost", "//127.0.0.1", "//#{host}"]),
     http: [
-      # Enable IPv6 and bind on all interfaces.
-      # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.
-      # See the documentation on https://bandit.hexdocs.pm/Bandit.html#t:options/0
-      # for details about using IPv6 vs IPv4 and loopback vs public addresses.
-      ip: {0, 0, 0, 0, 0, 0, 0, 0}
+      # ローカル専用 Web IDE のため、prod 環境でもループバック（127.0.0.1）のみにバインドする。
+      # Prolog 処理系はホストのファイル入出力を実行でき、認証・同時セッション数上限を持たないため、
+      # 外部ネットワークへ直接公開しないこと。
+      ip: {127, 0, 0, 1},
+      port: port
     ],
     secret_key_base: secret_key_base
 

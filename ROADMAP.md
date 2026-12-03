@@ -59,15 +59,15 @@
 ## Step 4: エディタと `MosaIde.Session` の接続（MVP完成）
 **目的**: エディタ上のコードとクエリを `mosa` で実行し、結果をリアルタイムに画面へ反映できるようにする。
 
-- **対象ファイル（3ファイル以内）**
-  1. `lib/mosa_ide_web/live/editor_live.ex`
-  2. `lib/mosa_ide/session.ex`（必要に応じたコールバック調整）
-  3. `test/mosa_ide_web/live/editor_live_test.exs`
+- **対象ファイル（各回3ファイル以内で分割実装）**
+  1. `lib/mosa_ide/session.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（Step 4 本体実装）
+  2. `test/mosa_ide/session_test.exs`（レビュー対応: `start/1`・`:owner`・`consult/3` の単体テストと外部 `:work_dir` 保護）
+  3. `config/runtime.exs` / `README.md`（レビュー対応: ローカル専用明記と `prod` のループバック限定バインド）
 - **主な作業**
-  - [ ] 「実行」ボタンからエディタ内のコードを `mosa` に読み込み（`consult` 相当）、クエリを実行するイベントを実装する
-  - [ ] 実行結果を LiveView の出力パネルへリアルタイムに表示する
-  - [ ] 「停止 / リセット」ボタンで `MosaIde.Session` を安全に再起動できるようにする
-  - [ ] エディタからの実行〜結果表示までの一連の結合テストを追加する
+  - [x] 「実行」ボタンからエディタ内のコードを `mosa` に読み込み（`consult` 相当）、クエリを実行するイベントを実装する
+  - [x] 実行結果を LiveView の出力パネルへリアルタイムに表示する
+  - [x] 「停止 / リセット」ボタンで `MosaIde.Session` を安全に再起動できるようにする
+  - [x] エディタからの実行〜結果表示までの一連の結合テストを追加する
 - **完了条件**
   - ブラウザ上で Prolog コードを記述・実行・リセットでき、全テストがパスすること。
 
