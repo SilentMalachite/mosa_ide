@@ -21,13 +21,13 @@ Security updates are applied to the latest state of the `main` branch.
 
 - **Local-only network binding**: Both `dev` (`config/dev.exs`) and `prod` (`config/runtime.exs`) bind strictly to `127.0.0.1` and allow WebSocket connections only from `localhost` and `127.0.0.1` origins.
 - **Expected behavior (out of scope)**:
-  - The `mosa` backend runs with the OS privileges of the user who starts `MosaIde` and supports standard Prolog file I/O predicates (such as `open/3`).
-  - There is no user authentication or global concurrent session cap (each browser tab spawns a `mosa` process with a default 256 MiB heap limit).
+  - Both the `mosa` and `mosatest` backends run with the OS privileges of the user who starts `MosaIde` and support standard Prolog file I/O predicates (such as `open/3`).
+  - There is no user authentication or global concurrent session cap (each browser tab spawns a `mosa` process with a default 256 MiB heap limit). Because `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with `ulimit -f`), and `SIGKILL` termination.
   - Deploying this application on a public or untrusted network without an external authentication/isolation layer is unsupported.
 - **In-scope vulnerabilities**:
   - Cross-Site WebSocket Hijacking (CSWSH) or `:check_origin` bypasses
   - Cross-Site Scripting (XSS) in the LiveView UI or output rendering
-  - Path traversal or unintended modification/deletion of files outside a session's isolated temporary `:work_dir` (for example, bypassing `own_work_dir?` protections)
+  - Path traversal or unintended modification/deletion of files outside a session's or test runner's isolated temporary working directory (for example, bypassing `own_work_dir?` or `TestRunner` filename protections)
   - Unbounded memory/process leaks or denial-of-service bugs triggered through normal UI inputs when bound locally
 
 ### Reporting a Vulnerability
@@ -64,13 +64,13 @@ When reporting, please include as much of the following information as possible:
 
 - **ループバック限定待受とオリジン検証**: `dev` 環境（`config/dev.exs`）・`prod` 環境（`config/runtime.exs`）ともに既定で `127.0.0.1` のみにバインドし、WebSocket の接続元オリジンを `localhost` および `127.0.0.1` に限定しています。
 - **設計上の前提（報告対象外）**:
-  - バックエンドの `mosa` プロセスはサーバー起動ユーザーの権限で動作し、Prolog のファイル入出力述語（`open/3` 等）を利用できます。
-  - ユーザー認証機能および同時セッション数の全体上限は設けていません（ブラウザタブ 1 つごとに既定ヒープ上限 256 MiB の `mosa` プロセスが起動します）。
+  - バックエンドの `mosa` および `mosatest` プロセスはサーバー起動ユーザーの権限で動作し、Prolog のファイル入出力述語（`open/3` 等）を利用できます。
+  - ユーザー認証機能および同時セッション数の全体上限は設けていません（ブラウザタブ 1 つごとに既定ヒープ上限 256 MiB の `mosa` プロセスが起動します）。なお、`mosatest` は `--heap-max` および `MOSA_HEAP_MAX` の対象外であるため、`MosaIde.TestRunner` が実行タイムアウト・出力バイト上限（`ulimit -f` 併用）・`SIGKILL` 強制停止によって保護します。
   - 適切な認証や隔離を行わずに不特定多数がアクセスできるネットワークへ公開する運用はサポート対象外です。
 - **報告対象となる脆弱性（In Scope）**:
   - WebSocket のオリジン検証回避（CSWSH）
   - LiveView 画面や実行出力表示におけるクロスサイトスクリプティング（XSS）
-  - セッション専用一時ディレクトリ外のファイルに対する意図しない読み書き・上書き・削除（外部 `:work_dir` 保護のバイパス等）
+  - セッションまたはテストランナー専用の一時作業ディレクトリ外のファイルに対する意図しない読み書き・上書き・削除（外部 `:work_dir` 保護や `TestRunner` ファイル名検証のバイパス等）
   - ローカル利用時の通常操作で発生するプロセスリークやメモリ枯渇・クラッシュ等の不具合
 
 ### 脆弱性の報告方法

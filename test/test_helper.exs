@@ -1,14 +1,32 @@
-# mosa バイナリが解決できない環境では :requires_mosa タグ付きの結合テストを自動除外する
-case MosaIde.MosaBin.resolve() do
-  {:ok, _path} ->
-    ExUnit.start()
+# mosa / mosatest バイナリが解決できない環境では対応する結合テストを自動除外する
+excludes = ExUnit.configuration()[:exclude] || []
 
-  {:error, _reason} ->
-    IO.puts(
-      :stderr,
-      "情報: mosa バイナリが見つからないため :requires_mosa タグの結合テストをスキップします（MOSA_BIN_PATH で指定可能）。"
-    )
+excludes =
+  case MosaIde.MosaBin.resolve() do
+    {:ok, _path} ->
+      excludes
 
-    existing_excludes = ExUnit.configuration()[:exclude] || []
-    ExUnit.start(exclude: Enum.uniq([:requires_mosa | existing_excludes]))
-end
+    {:error, _reason} ->
+      IO.puts(
+        :stderr,
+        "情報: mosa バイナリが見つからないため :requires_mosa タグの結合テストをスキップします（MOSA_BIN_PATH で指定可能）。"
+      )
+
+      [:requires_mosa | excludes]
+  end
+
+excludes =
+  case MosaIde.MosaBin.resolve_mosatest() do
+    {:ok, _path} ->
+      excludes
+
+    {:error, _reason} ->
+      IO.puts(
+        :stderr,
+        "情報: mosatest バイナリが見つからないため :requires_mosatest タグの結合テストをスキップします（MOSATEST_BIN_PATH / MOSA_BIN_PATH で指定可能）。"
+      )
+
+      [:requires_mosatest | excludes]
+  end
+
+ExUnit.start(exclude: Enum.uniq(excludes))

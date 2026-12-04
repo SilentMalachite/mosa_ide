@@ -4,6 +4,7 @@ defmodule MosaIde.SessionTest do
 
   @moduletag :requires_mosa
 
+  import Bitwise
   import ExUnit.CaptureLog
 
   alias MosaIde.{MosaBin, Session}
@@ -299,12 +300,15 @@ defmodule MosaIde.SessionTest do
       assert log =~ "unexpected_internal_bug"
     end
 
-    test "セッション専用の一時作業ディレクトリで実行され、終了時に削除される" do
+    test "セッション専用の一時作業ディレクトリ（乱数トークン・0o700）で実行され、終了時に削除される" do
       {:ok, session} = Session.start_link()
       work_dir = Session.work_dir(session)
 
       assert File.dir?(work_dir)
       assert work_dir != File.cwd!()
+      assert Path.basename(work_dir) =~ ~r/^mosa_ide_session_[A-Za-z0-9_-]{16}$/
+      assert {:ok, %File.Stat{mode: mode}} = File.stat(work_dir)
+      assert band(mode, 0o777) == 0o700
 
       # 相対パスでファイルを作成してもプロジェクト直下ではなく一時作業ディレクトリに作られること
       filename = "mosa_cd_check_#{System.unique_integer([:positive])}.txt"
@@ -539,13 +543,10 @@ defmodule MosaIde.SessionTest do
   end
 
   defp create_tmp_dir! do
-    tmp_dir =
-      Path.join(
-        System.tmp_dir!(),
-        "mosa_session_test_#{System.unique_integer([:positive])}"
-      )
+    token = :crypto.strong_rand_bytes(12) |> Base.url_encode64(padding: false)
+    tmp_dir = Path.join(System.tmp_dir!(), "mosa_session_test_#{token}")
 
-    File.mkdir_p!(tmp_dir)
+    File.mkdir!(tmp_dir)
     on_exit(fn -> File.rm_rf!(tmp_dir) end)
     tmp_dir
   end

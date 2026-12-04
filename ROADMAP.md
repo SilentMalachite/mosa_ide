@@ -76,7 +76,11 @@
 ## Step 5（拡張フェーズ・オプション）: IDE機能の強化
 MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組む拡張項目です。
 
-- [ ] **テストランナー連携**: `mosatest` をバックグラウンド実行し、テスト結果を一覧表示するパネルを追加する
+- [x] **テストランナー連携**: `mosatest` をバックグラウンド実行し、テスト結果を一覧表示するパネルを追加する
+  - Step 5-1a: `lib/mosa_ide/mosa_bin.ex` / `test/mosa_ide/mosa_bin_test.exs`（`mosatest` / `mosac` バイナリ解決拡張）
+  - Step 5-1b: `lib/mosa_ide/test_runner.ex` / `test/mosa_ide/test_runner_test.exs`（`mosatest` 非同期隔離実行・出力パース・強制停止制御）
+  - Step 5-1c: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（テスト実行 UI・結果一覧パネル統合と結合テスト）
+  - レビュー対応: `lib/mosa_ide/process_helper.ex` / `test/mosa_ide/process_helper_test.exs`（共通 Port 制御・乱数 `0o700` 一時ディレクトリ・検証ヘルパー抽出）、`MosaBinTest` タグ分離、`EditorLive` スクロール／実行中ガード／セッション起動エラー文言改善、コミュニティ・セキュリティ文書整合
 - [ ] **デバッガの可視化**: `mosa` のデバッガ出力（`Call`, `Exit`, `Redo`, `Fail`）をパースし、ステップ実行ボタンとトレース履歴を UI 化する
 - [ ] **ビルド連携**: `mosac` を呼び出してネイティブ実行ファイルを出力する機能を追加する
 - [ ] **入力補完**: `mosa-prolog` の組み込み述語および標準ライブラリ定義をエディタの補完辞書に登録する

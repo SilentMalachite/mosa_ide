@@ -30,7 +30,7 @@ defmodule MosaIde.Session do
 
   require Logger
 
-  alias MosaIde.{MosaBin, QueryNormalizer}
+  alias MosaIde.{MosaBin, ProcessHelper, QueryNormalizer}
 
   @default_timeout 5_000
   @default_startup_timeout 3_000
@@ -40,7 +40,6 @@ defmodule MosaIde.Session do
   @max_prompt_output_bytes 4_096
   @default_lang "ja_JP.UTF-8"
   @initial_prompt "?- "
-  @supported_version_regex ~r/^mosa 0\.5\.\d+/
   @consult_filename "main.pl"
 
   @type command_kind :: :query | :consult
@@ -179,7 +178,7 @@ defmodule MosaIde.Session do
   @spec consult(GenServer.server(), String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def consult(server, source_code, opts \\ []) when is_binary(source_code) and is_list(opts) do
     with {:ok, timeout} <- validate_query_timeout(Keyword.get(opts, :timeout)),
-         :ok <- validate_source_code(source_code) do
+         :ok <- ProcessHelper.validate_source_code(source_code) do
       safe_call(server, {:consult, source_code, timeout}, {:error, :not_running})
     end
   end
@@ -236,14 +235,16 @@ defmodule MosaIde.Session do
     # Supervisor / ExUnit 終了時に確実に terminate/2 を呼んで孤児プロセスと一時ディレクトリを片付ける
     Process.flag(:trap_exit, true)
 
-    with {:ok, lang} <- validate_lang(Keyword.get(opts, :lang, @default_lang)),
-         {:ok, default_timeout} <- fetch_pos_integer(opts, :timeout, @default_timeout),
+    with {:ok, lang} <- ProcessHelper.validate_lang(Keyword.get(opts, :lang, @default_lang)),
+         {:ok, default_timeout} <-
+           ProcessHelper.fetch_pos_integer(opts, :timeout, @default_timeout),
          {:ok, startup_timeout} <-
-           fetch_pos_integer(opts, :startup_timeout, @default_startup_timeout),
+           ProcessHelper.fetch_pos_integer(opts, :startup_timeout, @default_startup_timeout),
          {:ok, max_output_bytes} <-
-           fetch_pos_integer(opts, :max_output_bytes, @default_max_output_bytes),
-         {:ok, heap_max_mib} <- fetch_pos_integer(opts, :heap_max_mib, @default_heap_max_mib),
-         {:ok, owner} <- validate_owner(Keyword.get(opts, :owner)),
+           ProcessHelper.fetch_pos_integer(opts, :max_output_bytes, @default_max_output_bytes),
+         {:ok, heap_max_mib} <-
+           ProcessHelper.fetch_pos_integer(opts, :heap_max_mib, @default_heap_max_mib),
+         {:ok, owner} <- ProcessHelper.validate_owner(Keyword.get(opts, :owner)),
          {:ok, mosa_bin} <- resolve_mosa_bin(opts),
          {:ok, work_dir, own_work_dir?} <- prepare_work_dir(opts) do
       owner_ref = if is_pid(owner), do: Process.monitor(owner), else: nil
@@ -323,7 +324,7 @@ defmodule MosaIde.Session do
       _ = File.rm(Path.join(state.work_dir, @consult_filename))
     end
 
-    force_stop_port(state.port, state.os_pid)
+    ProcessHelper.force_stop_port(state.port, state.os_pid)
     restart_mosa_reply(state, :ok)
   end
 
@@ -378,7 +379,7 @@ defmodule MosaIde.Session do
   end
 
   def handle_info({:query_timeout, seq}, %{current: %{seq: seq} = current} = state) do
-    force_stop_port(state.port, state.os_pid)
+    ProcessHelper.force_stop_port(state.port, state.os_pid)
     GenServer.reply(current.from, {:error, :timeout})
     restart_mosa_noreply(state)
   end
@@ -399,7 +400,7 @@ defmodule MosaIde.Session do
     end
 
     # すでに終了通知済みのため kill -9 は呼ばずポート参照のみ安全に閉じる
-    safe_close_port(state.port)
+    ProcessHelper.safe_close_port(state.port)
     restart_mosa_noreply(state)
   end
 
@@ -422,7 +423,7 @@ defmodule MosaIde.Session do
       Process.cancel_timer(state.current.timer_ref)
     end
 
-    force_stop_port(state.port, state.os_pid)
+    ProcessHelper.force_stop_port(state.port, state.os_pid)
 
     if state.own_work_dir? and is_binary(state.work_dir) do
       File.rm_rf(state.work_dir)
@@ -485,7 +486,7 @@ defmodule MosaIde.Session do
   # 未完了のまま出力上限を超過した暴走時は強制停止してエラー返信し、新プロセスで復旧する
   defp handle_output_overflow(current, state) do
     Process.cancel_timer(current.timer_ref)
-    force_stop_port(state.port, state.os_pid)
+    ProcessHelper.force_stop_port(state.port, state.os_pid)
     GenServer.reply(current.from, {:error, :output_overflow})
     restart_mosa_noreply(state)
   end
@@ -546,7 +547,7 @@ defmodule MosaIde.Session do
 
       {:error, :not_running} ->
         # 直前のポート終了と競合した場合は呼び出し元を落とさずエラーを返し、即座に再起動する
-        safe_close_port(state.port)
+        ProcessHelper.safe_close_port(state.port)
         restart_mosa_reply(state, {:error, :not_running})
     end
   end
@@ -605,28 +606,6 @@ defmodule MosaIde.Session do
   defp validate_query_timeout(t) when is_integer(t) and t > 0, do: {:ok, t}
   defp validate_query_timeout(_invalid), do: {:error, :invalid_timeout}
 
-  defp validate_source_code(source_code) do
-    cond do
-      not String.valid?(source_code) -> {:error, :invalid_utf8}
-      String.contains?(source_code, <<0>>) -> {:error, :invalid_source}
-      true -> :ok
-    end
-  end
-
-  defp validate_owner(nil), do: {:ok, nil}
-  defp validate_owner(pid) when is_pid(pid), do: {:ok, pid}
-  defp validate_owner(_invalid), do: {:error, :invalid_options}
-
-  defp validate_lang(lang) when is_binary(lang), do: {:ok, lang}
-  defp validate_lang(_invalid), do: {:error, :invalid_options}
-
-  defp fetch_pos_integer(opts, key, default) do
-    case Keyword.get(opts, key, default) do
-      val when is_integer(val) and val > 0 -> {:ok, val}
-      _invalid -> {:error, :invalid_options}
-    end
-  end
-
   defp resolve_mosa_bin(opts) do
     case Keyword.get(opts, :mosa_bin) do
       nil -> MosaBin.resolve()
@@ -639,15 +618,9 @@ defmodule MosaIde.Session do
   defp prepare_work_dir(opts) do
     case Keyword.get(opts, :work_dir) do
       nil ->
-        dir =
-          Path.join(
-            System.tmp_dir!(),
-            "mosa_ide_session_#{System.unique_integer([:positive, :monotonic])}"
-          )
-
-        case File.mkdir_p(dir) do
-          :ok -> {:ok, dir, true}
-          {:error, reason} -> {:error, {:work_dir_error, reason}}
+        case ProcessHelper.create_temp_dir("mosa_ide_session") do
+          {:ok, dir} -> {:ok, dir, true}
+          {:error, _reason} = error -> error
         end
 
       dir when is_binary(dir) and dir != "" ->
@@ -667,13 +640,13 @@ defmodule MosaIde.Session do
   # 起動前に mosa --version を時間制限付きで実行し、想定外バージョンやハングを早期検出する
   defp verify_mosa_version(mosa_bin, deadline) do
     with {:ok, port} <-
-           safe_open_port(mosa_bin, [
+           ProcessHelper.safe_open_port(mosa_bin, [
              :binary,
              :exit_status,
              :stderr_to_stdout,
              args: ["--version"]
            ]) do
-      os_pid = fetch_os_pid(port)
+      os_pid = ProcessHelper.fetch_os_pid(port)
       wait_version_output(port, os_pid, "", deadline)
     end
   end
@@ -686,28 +659,28 @@ defmodule MosaIde.Session do
         new_buffer = buffer <> chunk
 
         if byte_size(new_buffer) > @max_version_output_bytes do
-          force_stop_port(port, os_pid)
+          ProcessHelper.force_stop_port(port, os_pid)
           {:error, {:unsupported_version, :output_too_large}}
         else
           wait_version_output(port, os_pid, new_buffer, deadline)
         end
 
       {^port, {:exit_status, 0}} ->
-        safe_close_port(port)
+        ProcessHelper.safe_close_port(port)
         trimmed = String.trim(buffer)
 
-        if Regex.match?(@supported_version_regex, trimmed) do
+        if ProcessHelper.supported_version?(trimmed) do
           :ok
         else
           {:error, {:unsupported_version, trimmed}}
         end
 
       {^port, {:exit_status, status}} ->
-        safe_close_port(port)
+        ProcessHelper.safe_close_port(port)
         {:error, {:unsupported_version, {status, String.trim(buffer)}}}
     after
       remaining ->
-        force_stop_port(port, os_pid)
+        ProcessHelper.force_stop_port(port, os_pid)
         {:error, :version_check_timeout}
     end
   end
@@ -739,35 +712,21 @@ defmodule MosaIde.Session do
       ]
     ]
 
-    with {:ok, port} <- safe_open_port(mosa_bin, port_opts) do
-      os_pid = fetch_os_pid(port)
+    with {:ok, port} <- ProcessHelper.safe_open_port(mosa_bin, port_opts) do
+      os_pid = ProcessHelper.fetch_os_pid(port)
 
       case wait_initial_prompt(port, "", deadline) do
         :ok ->
           {:ok, port, os_pid}
 
         {:error, reason} = error when reason in [:startup_timeout, :startup_output_overflow] ->
-          force_stop_port(port, os_pid)
+          ProcessHelper.force_stop_port(port, os_pid)
           error
 
         {:error, _reason} = error ->
-          safe_close_port(port)
+          ProcessHelper.safe_close_port(port)
           error
       end
-    end
-  end
-
-  defp safe_open_port(executable, port_opts) do
-    {:ok, Port.open({:spawn_executable, executable}, port_opts)}
-  rescue
-    e in ErlangError -> {:error, {:spawn_failed, e.original}}
-    e in ArgumentError -> {:error, {:spawn_failed, e.message}}
-  end
-
-  defp fetch_os_pid(port) do
-    case Port.info(port, :os_pid) do
-      {:os_pid, pid} -> pid
-      _ -> nil
     end
   end
 
@@ -832,37 +791,5 @@ defmodule MosaIde.Session do
     bin_size = byte_size(binary)
     suf_size = byte_size(suffix)
     bin_size >= suf_size and binary_part(binary, bin_size - suf_size, suf_size) == suffix
-  end
-
-  # BEAM 管理下で生存中のポートに限り SIGKILL してからポートを閉じ、PID 再利用リスクを防ぐ
-  defp force_stop_port(port, os_pid) do
-    if is_port(port) and Port.info(port) != nil do
-      if is_integer(os_pid) do
-        case System.find_executable("kill") do
-          nil ->
-            :ok
-
-          kill_bin ->
-            System.cmd(kill_bin, ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
-            :ok
-        end
-      end
-
-      safe_close_port(port)
-    end
-
-    :ok
-  end
-
-  defp safe_close_port(port) do
-    if is_port(port) and Port.info(port) != nil do
-      try do
-        Port.close(port)
-      rescue
-        ArgumentError -> :ok
-      end
-    end
-
-    :ok
   end
 end

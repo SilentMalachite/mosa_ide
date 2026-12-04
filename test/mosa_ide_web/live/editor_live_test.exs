@@ -282,6 +282,54 @@ defmodule MosaIdeWeb.EditorLiveTest do
       assert has_element?(view, "#output-entry-6")
       assert has_element?(view, "#output-entry-105")
     end
+
+    test "セッションの起動・再起動エラー理由が生のタプルではなく日本語メッセージでバナー表示されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      # テスト中に元の Session プロセスが残留しないよう先に停止しておく
+      if old_pid = :sys.get_state(view.pid).socket.assigns.session_pid do
+        Session.stop(old_pid)
+      end
+
+      cases = [
+        {{:work_dir_error, :eacces}, "セッション用一時ディレクトリの作成に失敗しました: :eacces"},
+        {{:invalid_work_dir, "/tmp/missing_dir"}, "セッションの作業ディレクトリが見つかりません: /tmp/missing_dir"},
+        {{:spawn_failed, :enoent}, "mosa プロセスの起動に失敗しました: :enoent"},
+        {{:startup_exited, 2}, "mosa が起動途中で終了しました（終了コード: 2）。"},
+        {:startup_output_overflow, "mosa の起動出力サイズが上限を超過したため中断しました。"},
+        {{:restart_failed, {:startup_exited, 2}},
+         "Mosa セッションの再起動に失敗しました（mosa が起動途中で終了しました（終了コード: 2））。"}
+      ]
+
+      capture_log(fn ->
+        for {reason, expected_message} <- cases do
+          fake_pid = spawn(fn -> :ok end)
+          fake_ref = make_ref()
+
+          :sys.replace_state(view.pid, fn state ->
+            socket = %{
+              state.socket
+              | assigns: %{
+                  state.socket.assigns
+                  | session_pid: fake_pid,
+                    session_ref: fake_ref,
+                    status: :idle,
+                    session_error: nil
+                }
+            }
+
+            %{state | socket: socket}
+          end)
+
+          send(view.pid, {:DOWN, fake_ref, :process, fake_pid, reason})
+
+          assert has_element?(view, "#session-status-badge", "エラー")
+          assert has_element?(view, "#session-error-banner", expected_message)
+        end
+      end)
+    end
   end
 
   describe "MosaIde.Session 連携（コード読み込み・クエリ実行・リセット）" do
@@ -446,14 +494,36 @@ defmodule MosaIdeWeb.EditorLiveTest do
       assert has_element?(view, "#run-query-button[disabled][aria-busy=\"true\"]", "実行中...")
       assert has_element?(view, "#output-panel[aria-busy=\"true\"]")
 
-      # 実行中の二重送信はエラーメッセージを出して拒否されること
-      render_hook(view, "run_query", %{"query" => %{"expression" => "X = 1."}})
+      # 実行中の二重送信（非空・空白クエリとも）は副作用なしでエラーメッセージを出して拒否されること
+      code_before_reject = :sys.get_state(view.pid).socket.assigns.code
+
+      render_hook(view, "run_query", %{
+        "query" => %{"expression" => "X = 1.", "code" => "ignored_during_running(1).\n"}
+      })
 
       assert has_element?(
                view,
-               "#output-panel",
+               "#output-entry-1",
                "現在クエリを実行中です。完了を待つか「停止 / リセット」を押してください。"
              )
+
+      render_hook(view, "run_query", %{
+        "query" => %{"expression" => "   ", "code" => "ignored_during_running(2).\n"}
+      })
+
+      assert has_element?(
+               view,
+               "#output-entry-2",
+               "現在クエリを実行中です。完了を待つか「停止 / リセット」を押してください。"
+             )
+
+      assert :sys.get_state(view.pid).socket.assigns.code == code_before_reject
+
+      assert view
+             |> render()
+             |> LazyHTML.from_fragment()
+             |> LazyHTML.query("input#prolog-query")
+             |> LazyHTML.attribute("value") == ["repeat, fail."]
 
       # タイムアウトを待たず即座に停止・リセットして復帰できること
       view |> element("#reset-session-button") |> render_click()
@@ -617,6 +687,411 @@ defmodule MosaIdeWeb.EditorLiveTest do
     end
   end
 
+  describe "テストランナーパネル UI と入力検証" do
+    test "タブリスト・テスト実行フォーム・初期空状態が表示されアクセシビリティ属性が正しいこと", %{
+      conn: conn
+    } do
+      {:ok, view, html} = live(conn, ~p"/editor")
+
+      assert has_element?(view, "h2#results-pane-heading", "出力結果とテスト結果")
+
+      assert has_element?(
+               view,
+               "#results-tablist[role=\"tablist\"][aria-label=\"結果表示の切り替え\"][phx-hook=\"MosaIdeWeb.EditorLive.ResultsTabList\"]"
+             )
+
+      assert has_element?(
+               view,
+               "button#tab-output[type=\"button\"][role=\"tab\"][tabindex=\"0\"][aria-selected=\"true\"][aria-controls=\"output-tabpanel\"]"
+             )
+
+      assert has_element?(
+               view,
+               "button#tab-tests[type=\"button\"][role=\"tab\"][tabindex=\"-1\"][aria-selected=\"false\"][aria-controls=\"test-runner-panel\"]",
+               "テスト結果"
+             )
+
+      assert has_element?(
+               view,
+               "#output-tabpanel[role=\"tabpanel\"][aria-labelledby=\"tab-output\"]"
+             )
+
+      assert has_element?(view, "#output-panel[role=\"log\"][tabindex=\"0\"]")
+
+      refute has_element?(view, "#output-tabpanel[hidden]")
+
+      assert has_element?(view, "form#test-runner-form")
+
+      assert has_element?(
+               view,
+               "input#test-code[type=\"hidden\"][name=\"test_run[code]\"][phx-update=\"ignore\"]"
+             )
+
+      assert has_element?(
+               view,
+               "button#run-tests-button[type=\"submit\"][aria-busy=\"false\"]",
+               "テスト実行"
+             )
+
+      assert has_element?(view, "button#clear-output-button")
+      refute has_element?(view, "button#clear-test-results-button")
+
+      assert has_element?(
+               view,
+               "#test-runner-panel[role=\"tabpanel\"][tabindex=\"0\"][aria-labelledby=\"tab-tests\"][aria-busy=\"false\"][hidden]"
+             )
+
+      assert has_element?(view, "#test-empty-state")
+      refute has_element?(view, "#test-tab-badge")
+
+      [initial_test_code] =
+        html
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("input#test-code")
+        |> LazyHTML.attribute("value")
+
+      assert initial_test_code =~ "grandparent(X, Z) :-"
+    end
+
+    test "タブ切替・クリアボタン切替・クエリ実行時の出力タブ復帰が正しく機能し、エディタ DOM ID が保持されること",
+         %{
+           conn: conn
+         } do
+      {:ok, view, initial_html} = live(conn, ~p"/editor")
+      initial_ids = extract_editor_ids(initial_html)
+
+      render_hook(view, "run_query", %{"query" => %{"expression" => "   "}})
+      assert has_element?(view, "#output-entry-1", "クエリを入力してください（例: X = hello.）。")
+
+      view |> element("#tab-tests") |> render_click()
+
+      assert has_element?(view, "button#tab-output[tabindex=\"-1\"][aria-selected=\"false\"]")
+      assert has_element?(view, "button#tab-tests[tabindex=\"0\"][aria-selected=\"true\"]")
+      assert has_element?(view, "#output-tabpanel[hidden]")
+      refute has_element?(view, "#test-runner-panel[hidden]")
+      refute has_element?(view, "button#clear-output-button")
+      assert has_element?(view, "button#clear-test-results-button")
+      assert extract_editor_ids(render(view)) == initial_ids
+
+      # 未知のタブ名が渡されても状態を壊さず維持すること
+      render_hook(view, "switch_tab", %{"tab" => "unknown_tab"})
+      assert has_element?(view, "button#tab-tests[aria-selected=\"true\"]")
+
+      # テストタブでエラー表示中もヘッダーのクリアボタンで空状態へ戻せること
+      render_hook(view, "run_tests", %{})
+      assert has_element?(view, "#test-error-alert")
+      view |> element("#clear-test-results-button") |> render_click()
+      refute has_element?(view, "#test-error-alert")
+      assert has_element?(view, "#test-empty-state")
+
+      # テストタブ表示中にクエリを実行（または空クエリ送信）すると自動で出力タブへ復帰すること
+      render_hook(view, "run_query", %{"query" => %{"expression" => "   "}})
+      assert has_element?(view, "button#tab-output[tabindex=\"0\"][aria-selected=\"true\"]")
+      refute has_element?(view, "#output-tabpanel[hidden]")
+      assert has_element?(view, "#output-entry-1", "クエリを入力してください（例: X = hello.）。")
+      assert has_element?(view, "#output-entry-2", "クエリを入力してください（例: X = hello.）。")
+      assert has_element?(view, "button#clear-output-button")
+      refute has_element?(view, "button#clear-test-results-button")
+      assert extract_editor_ids(render(view)) == initial_ids
+    end
+
+    test "run_tests への不正・欠損ペイロードとコードサイズ上限超過時にクラッシュせずエラー表示すること", %{
+      conn: conn
+    } do
+      {:ok, view, initial_html} = live(conn, ~p"/editor")
+      initial_ids = extract_editor_ids(initial_html)
+
+      for invalid_payload <- [%{}, %{"test_run" => %{"code" => 123}}] do
+        render_hook(view, "run_tests", invalid_payload)
+
+        assert has_element?(
+                 view,
+                 "#test-error-alert",
+                 "不正なテスト実行リクエストを受信しました。"
+               )
+
+        assert has_element?(view, "button#tab-tests[aria-selected=\"true\"]")
+        assert extract_editor_ids(render(view)) == initial_ids
+      end
+
+      oversized_code = String.duplicate("a", 262_145)
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => oversized_code}})
+
+      assert has_element?(
+               view,
+               "#test-error-alert",
+               "コードのデータサイズが大きすぎます（最大 256 KB まで）。"
+             )
+
+      stored_code = :sys.get_state(view.pid).socket.assigns.code
+      assert byte_size(stored_code) < 262_144
+      assert stored_code =~ "grandparent(X, Z) :-"
+      assert extract_editor_ids(render(view)) == initial_ids
+    end
+  end
+
+  describe "テストランナー連携（mosatest）" do
+    @describetag :requires_mosatest
+
+    test "全件合格する test/3 コード（日本語テスト含む）で「合格」バッジと結果サマリーが表示されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      passing_code = """
+      parent(alice, bob).
+      parent(bob, charlie).
+      grandparent(X, Z) :- parent(X, Y), parent(Y, Z).
+
+      test(grandparent_ok, grandparent(alice, charlie), true).
+      test('日本語テスト', grandparent(alice, Who), solutions([Who = charlie])).
+      """
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => passing_code}})
+
+      rendered = render_async(view, 10_000)
+      assert rendered =~ "すべてのテストが合格しました。"
+      assert has_element?(view, "button#tab-tests[aria-selected=\"true\"]")
+      assert has_element?(view, "#test-tab-badge", "合格")
+      assert has_element?(view, "#test-result-status-badge", "合格")
+
+      assert has_element?(
+               view,
+               "#test-result-summary[role=\"status\"]",
+               "すべてのテストが合格しました。"
+             )
+
+      refute has_element?(view, "#test-failure-list")
+      refute has_element?(view, "#test-stderr-section")
+      refute has_element?(view, "#test-error-alert")
+
+      # UI に不要な巨大フィールド（stderr / raw_output）を assigns へ重複保持していないこと
+      stored_result = :sys.get_state(view.pid).socket.assigns.test_result
+      refute Map.has_key?(stored_result, :stderr)
+      refute Map.has_key?(stored_result, :raw_output)
+    end
+
+    test "合格と不合格の混在および標準出力を含むテストで失敗リストと標準出力が表示され、クリアできること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      mixed_code = """
+      run_log(Name) :- write(user_output, ran(Name)), nl(user_output).
+
+      test(pass_case, run_log(a), true).
+      test(fail_case, (run_log(b), fail), true).
+      test(wrong_sol, (X = 1), solutions([X = 2])).
+      """
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => mixed_code}})
+
+      rendered = render_async(view, 10_000)
+      assert rendered =~ "2 件のテスト失敗またはエラーがあります。"
+      assert has_element?(view, "#test-tab-badge", "失敗 (2件)")
+      assert has_element?(view, "#test-result-status-badge", "失敗 (2件)")
+      assert has_element?(view, "#test-failure-list")
+      assert has_element?(view, "#test-failure-entry-1", "run_log(b)")
+      assert has_element?(view, "#test-failure-entry-2", "X=1")
+      assert has_element?(view, "#test-stdout-body", "ran(a)")
+      assert has_element?(view, "#test-stdout-body", "ran(b)")
+      refute has_element?(view, "#test-stderr-section")
+
+      view |> element("#clear-test-results-button") |> render_click()
+
+      refute has_element?(view, "#test-result-container")
+      refute has_element?(view, "#test-tab-badge")
+      assert has_element?(view, "#test-empty-state")
+    end
+
+    test "user_error への標準エラー出力があるテスト（合格・失敗混在含む）で標準エラー出力セクションが表示されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      # 合格テストでも user_error 出力があれば標準エラー出力セクションに表示されること
+      pass_with_stderr_code = """
+      test(pass_stderr, (write(user_error, 'stderr diagnostic line'), nl(user_error)), true).
+      """
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => pass_with_stderr_code}})
+      _ = render_async(view, 10_000)
+
+      assert has_element?(view, "#test-result-status-badge", "合格")
+      assert has_element?(view, "#test-stderr-section")
+      assert has_element?(view, "#test-stderr-body", "stderr diagnostic line")
+
+      # 失敗行と偽の試験なし文言・追加エラー出力が混在しても :failed となり未抽出行が標準エラー出力に表示されること
+      fail_with_extra_stderr_code = """
+      test(fail_stderr, (
+        write(user_error, 'mosatest: main.pl に試験がありません'), nl(user_error),
+        write(user_error, 'extra error detail'), nl(user_error),
+        fail
+      ), true).
+      """
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => fail_with_extra_stderr_code}})
+      _ = render_async(view, 10_000)
+
+      assert has_element?(view, "#test-result-status-badge", "失敗 (1件)")
+      assert has_element?(view, "#test-failure-entry-1")
+      assert has_element?(view, "#test-stderr-section")
+      assert has_element?(view, "#test-stderr-body", "extra error detail")
+    end
+
+    test "test/3 を含まない初期コードでフォーム送信すると「テストなし」とガイドが表示されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      view
+      |> form("#test-runner-form")
+      |> render_submit()
+
+      _ = render_async(view, 10_000)
+      assert has_element?(view, "#test-tab-badge", "テストなし")
+      assert has_element?(view, "#test-result-status-badge", "テストなし")
+      assert has_element?(view, "#test-no-tests-guide")
+    end
+
+    test "構文エラーを含むコードで失敗詳細が表示され、エディタ DOM ID が不変であること", %{
+      conn: conn
+    } do
+      {:ok, view, initial_html} = live(conn, ~p"/editor")
+      initial_ids = extract_editor_ids(initial_html)
+
+      broken_code = "broken(a, b\n"
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => broken_code}})
+
+      rendered = render_async(view, 10_000)
+      assert has_element?(view, "#test-result-status-badge", "失敗 (1件)")
+      assert has_element?(view, "#test-failure-entry-1")
+      assert extract_editor_ids(rendered) == initial_ids
+    end
+
+    test "無限ループテスト実行中に二重実行拒否と「テスト中断」で過去結果が残らず安全に中断・再実行できること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      # 一度テストに合格させてから、次のテスト実行・中断時に過去結果が残らないことを検証する
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => "test(ok, true, true)."}})
+      assert render_async(view, 10_000) =~ "すべてのテストが合格しました。"
+      assert has_element?(view, "#test-result-container")
+
+      infinite_code = """
+      test(infinite_loop, (repeat, fail), true).
+      """
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => infinite_code}})
+
+      refute has_element?(view, "#test-result-container")
+      assert has_element?(view, "#test-tab-badge", "実行中...")
+      assert has_element?(view, "#run-tests-button[disabled][aria-busy=\"true\"]", "テスト実行中...")
+      assert has_element?(view, "#test-runner-panel[aria-busy=\"true\"]")
+      assert has_element?(view, "#test-running-indicator")
+      assert has_element?(view, "#cancel-tests-button")
+
+      # 実行中の二重送信は拒否され実行中状態を維持すること
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => "test(a, true, true)."}})
+
+      assert has_element?(
+               view,
+               "#test-error-alert",
+               "現在テストを実行中です。完了を待つか「テスト中断」を押してください。"
+             )
+
+      assert has_element?(view, "#run-tests-button[disabled]")
+
+      # 「テスト中断」ボタンで即座に停止・復帰でき、前回の合格結果も残らないこと
+      view |> element("#cancel-tests-button") |> render_click()
+
+      refute has_element?(view, "#run-tests-button[disabled]")
+      refute has_element?(view, "#cancel-tests-button")
+      refute has_element?(view, "#test-result-container")
+      assert has_element?(view, "#test-error-alert", "テストの実行を中断しました。")
+
+      # 中断後に正常なテストを再実行できること
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => "test(ok2, true, true)."}})
+      rendered_ok = render_async(view, 10_000)
+      assert rendered_ok =~ "すべてのテストが合格しました。"
+      assert has_element?(view, "#test-result-status-badge", "合格")
+    end
+
+    @tag :requires_mosa
+    test "無限ループテスト実行中の「停止 / リセット」でテスト中断と Mosa セッション再起動が行われ再実行できること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => "test(ok, true, true)."}})
+      assert render_async(view, 10_000) =~ "すべてのテストが合格しました。"
+
+      infinite_code = """
+      test(infinite_loop, (repeat, fail), true).
+      """
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => infinite_code}})
+      assert has_element?(view, "#run-tests-button[disabled]")
+
+      view |> element("#reset-session-button") |> render_click()
+
+      refute has_element?(view, "#run-tests-button[disabled]")
+      refute has_element?(view, "#cancel-tests-button")
+      refute has_element?(view, "#test-tab-badge")
+      refute has_element?(view, "#test-result-container")
+      assert render(view) =~ "実行を中断し、Mosa セッションをリセットしました。"
+
+      # リセット後に正常なテストを再実行できること
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => "test(ok3, true, true)."}})
+      rendered_ok = render_async(view, 10_000)
+      assert rendered_ok =~ "すべてのテストが合格しました。"
+      assert has_element?(view, "#test-result-status-badge", "合格")
+    end
+
+    test "無限ループテスト実行中に LiveView が :normal 終了した場合、mosatest OS プロセスと一時作業ディレクトリが確実に終了・削除されること",
+         %{conn: conn} do
+      unique = :crypto.strong_rand_bytes(8) |> Base.url_encode64(padding: false)
+      marker_file = Path.join(System.tmp_dir!(), "editor_live_normal_stop_#{unique}")
+      work_dir_token = "mosa_live_marker_#{unique}.txt"
+
+      on_exit(fn ->
+        File.rm(marker_file)
+      end)
+
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      infinite_code = """
+      test(infinite_loop, (
+        open('#{work_dir_token}', write, S1), write(S1, ok), close(S1),
+        open('#{marker_file}', write, S2), write(S2, started), close(S2),
+        repeat, fail
+      ), true).
+      """
+
+      render_hook(view, "run_tests", %{"test_run" => %{"code" => infinite_code}})
+      assert has_element?(view, "#test-running-indicator")
+
+      # mosatest が実際に起動して一時作業ディレクトリ上で無限ループへ入ったことを確認する
+      assert wait_until(fn -> File.regular?(marker_file) end)
+
+      assert [marker_in_work_dir] =
+               Path.wildcard(Path.join([System.tmp_dir!(), "mosa_ide_test_*", work_dir_token]))
+
+      work_dir = Path.dirname(marker_in_work_dir)
+      assert File.dir?(work_dir)
+
+      mosatest_os_pid = find_os_pid_for_work_dir(work_dir)
+      assert is_integer(mosatest_os_pid)
+      assert os_process_alive?(mosatest_os_pid)
+
+      GenServer.stop(view.pid, :normal)
+      assert wait_until(fn -> not os_process_alive?(mosatest_os_pid) end)
+      assert wait_until(fn -> not File.exists?(work_dir) end)
+    end
+  end
+
   defp extract_editor_ids(html) do
     doc = LazyHTML.from_fragment(html)
 
@@ -633,6 +1108,56 @@ defmodule MosaIdeWeb.EditorLiveTest do
     {wrapper_ids, editor_ids}
   end
 
+  defp find_os_pid_for_work_dir(work_dir) do
+    # async テスト並行実行中に BEAM VM 全体の CWD を書き換えないよう、子プロセスで物理パスを解決する
+    {canonical_work_dir_out, 0} = System.cmd("pwd", ["-P"], cd: work_dir)
+    canonical_work_dir = String.trim(canonical_work_dir_out)
+
+    Port.list()
+    |> Enum.flat_map(fn port ->
+      case Port.info(port, :os_pid) do
+        {:os_pid, os_pid} when is_integer(os_pid) -> [os_pid]
+        _ -> []
+      end
+    end)
+    |> Enum.uniq()
+    |> Enum.find(fn os_pid ->
+      os_process_cwd(os_pid) == {:ok, canonical_work_dir}
+    end)
+  end
+
+  defp os_process_cwd(os_pid) do
+    case File.read_link("/proc/#{os_pid}/cwd") do
+      {:ok, cwd} ->
+        {:ok, cwd}
+
+      {:error, _reason} ->
+        case System.find_executable("lsof") do
+          nil ->
+            :error
+
+          lsof_bin ->
+            {output, status} =
+              System.cmd(
+                lsof_bin,
+                ["-w", "-a", "-p", Integer.to_string(os_pid), "-d", "cwd", "-Fn"],
+                stderr_to_stdout: true
+              )
+
+            if status == 0 do
+              output
+              |> String.split("\n", trim: true)
+              |> Enum.find_value(:error, fn
+                "n" <> path when path != "" -> {:ok, path}
+                _other -> nil
+              end)
+            else
+              :error
+            end
+        end
+    end
+  end
+
   defp os_process_alive?(os_pid) do
     case System.find_executable("kill") do
       nil ->
@@ -646,7 +1171,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
     end
   end
 
-  defp wait_until(fun, retries \\ 100)
+  defp wait_until(fun, retries \\ 250)
   defp wait_until(_fun, 0), do: false
 
   defp wait_until(fun, retries) do

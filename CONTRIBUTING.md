@@ -19,7 +19,7 @@ Thank you for your interest in contributing to `MosaIde`!
 1. Ensure the required tools are installed:
    - Elixir 1.18+ (Erlang/OTP 27+)
    - Phoenix 1.8+
-   - Local `mosa` binary (`0.5.x`)
+   - Local `mosa` and `mosatest` binaries (`0.5.x`)
 2. Install dependencies and build frontend assets:
 
    ```sh
@@ -37,8 +37,8 @@ Thank you for your interest in contributing to `MosaIde`!
 1. Fork the repository and create a focused branch from `main`.
 2. Keep changes small and self-contained (one clear purpose per pull request).
 3. Add or update `ExUnit` tests for every behavioral change:
-   - Tests that execute the real `mosa` binary must be tagged with `@tag :requires_mosa` (or `@describetag :requires_mosa` / `@moduletag :requires_mosa`) so environments without `mosa` can automatically skip them.
-   - Pure unit tests and UI/validation LiveView tests should run without requiring `mosa`.
+   - Tests that execute the real `mosa` binary must be tagged with `@tag :requires_mosa` (or `@describetag :requires_mosa` / `@moduletag :requires_mosa`), and tests that execute the real `mosatest` binary must be tagged with `@tag :requires_mosatest` (or `@describetag :requires_mosatest` / `@moduletag :requires_mosatest`), so environments without those binaries can automatically skip them.
+   - Pure unit tests and UI/validation LiveView tests should run without requiring external Mosa binaries.
 4. Ensure all quality gates pass before opening a pull request:
 
    ```sh
@@ -46,6 +46,7 @@ Thank you for your interest in contributing to `MosaIde`!
    mix compile --warnings-as-errors
    MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
    MOSA_BIN_PATH=/nonexistent mix test
+   MOSATEST_BIN_PATH=/nonexistent mix test
    ```
 
 5. Use the repository's Pull Request template and clearly describe your changes, motivation, and test results.
@@ -71,7 +72,7 @@ By contributing to `MosaIde`, you agree that your contributions will be licensed
 1. 必要なツールを用意します。
    - Elixir 1.18 以降（Erlang/OTP 27 以降）
    - Phoenix 1.8 以降
-   - ローカルの `mosa` 実行ファイル（`0.5.x`）
+   - ローカルの `mosa` および `mosatest` 実行ファイル（`0.5.x`）
 2. 依存関係の取得とアセット構築を行います。
 
    ```sh
@@ -89,8 +90,8 @@ By contributing to `MosaIde`, you agree that your contributions will be licensed
 1. リポジトリをフォークし、`main` ブランチから目的ごとに独立した作業ブランチを作成してください。
 2. 1 つの Pull Request に 1 つの目的を収め、レビューしやすい小さな差分に保ってください。
 3. 機能追加やバグ修正には、必ず `ExUnit` のテストを追加・更新してください。
-   - 実バイナリ `mosa` を起動するテストには `@tag :requires_mosa`（または `@describetag :requires_mosa` / `@moduletag :requires_mosa`）を付与し、`mosa` 未導入環境で自動スキップできるようにしてください。
-   - 入力検証や純粋ロジックのテストは `mosa` なしで動作するように記述してください。
+   - 実バイナリ `mosa` を起動するテストには `@tag :requires_mosa`（または `@describetag :requires_mosa` / `@moduletag :requires_mosa`）、実バイナリ `mosatest` を起動するテストには `@tag :requires_mosatest`（または `@describetag :requires_mosatest` / `@moduletag :requires_mosatest`）を付与し、該当バイナリ未導入環境で自動スキップできるようにしてください。
+   - 入力検証や純粋ロジックのテストは外部バイナリなしで動作するように記述してください。
 4. Pull Request を作成する前に、以下の品質チェックがすべてパスすることを確認してください。
 
    ```sh
@@ -98,6 +99,7 @@ By contributing to `MosaIde`, you agree that your contributions will be licensed
    mix compile --warnings-as-errors
    MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
    MOSA_BIN_PATH=/nonexistent mix test
+   MOSATEST_BIN_PATH=/nonexistent mix test
    ```
 
 5. リポジトリの Pull Request テンプレートに沿って、変更内容・理由・テスト結果をわかりやすく記載してください。
