@@ -22,7 +22,7 @@ Security updates are applied to the latest state of the `main` branch.
 - **Local-only network binding**: Both `dev` (`config/dev.exs`) and `prod` (`config/runtime.exs`) bind strictly to `127.0.0.1` and allow WebSocket connections only from `localhost` and `127.0.0.1` origins.
 - **Expected behavior (out of scope)**:
   - Both the `mosa` and `mosatest` backends run with the OS privileges of the user who starts `MosaIde` and support standard Prolog file I/O predicates (such as `open/3`).
-  - There is no user authentication or global concurrent session cap (each browser tab spawns a `mosa` process with a default 256 MiB heap limit). Because `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with `ulimit -f`), and `SIGKILL` termination.
+  - There is no user authentication or global concurrent session cap (each browser tab spawns one `mosa` process for normal execution and, when the debugger is used, spawns one additional `mosa` process on demand — up to 2 `mosa` processes per tab, each with a default 256 MiB heap limit). Because `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with `ulimit -f`), and `SIGKILL` termination.
   - Deploying this application on a public or untrusted network without an external authentication/isolation layer is unsupported.
 - **In-scope vulnerabilities**:
   - Cross-Site WebSocket Hijacking (CSWSH) or `:check_origin` bypasses
@@ -65,7 +65,7 @@ When reporting, please include as much of the following information as possible:
 - **ループバック限定待受とオリジン検証**: `dev` 環境（`config/dev.exs`）・`prod` 環境（`config/runtime.exs`）ともに既定で `127.0.0.1` のみにバインドし、WebSocket の接続元オリジンを `localhost` および `127.0.0.1` に限定しています。
 - **設計上の前提（報告対象外）**:
   - バックエンドの `mosa` および `mosatest` プロセスはサーバー起動ユーザーの権限で動作し、Prolog のファイル入出力述語（`open/3` 等）を利用できます。
-  - ユーザー認証機能および同時セッション数の全体上限は設けていません（ブラウザタブ 1 つごとに既定ヒープ上限 256 MiB の `mosa` プロセスが起動します）。なお、`mosatest` は `--heap-max` および `MOSA_HEAP_MAX` の対象外であるため、`MosaIde.TestRunner` が実行タイムアウト・出力バイト上限（`ulimit -f` 併用）・`SIGKILL` 強制停止によって保護します。
+  - ユーザー認証機能および同時セッション数の全体上限は設けていません（ブラウザタブ 1 つごとに通常実行用の `mosa` プロセスが 1 つ起動し、デバッガ利用時にはデバッグ用の `mosa` プロセスがオンデマンドで 1 つ追加起動します。タブあたり最大 2 プロセスで、既定ヒープ上限は各 256 MiB です）。なお、`mosatest` は `--heap-max` および `MOSA_HEAP_MAX` の対象外であるため、`MosaIde.TestRunner` が実行タイムアウト・出力バイト上限（`ulimit -f` 併用）・`SIGKILL` 強制停止によって保護します。
   - 適切な認証や隔離を行わずに不特定多数がアクセスできるネットワークへ公開する運用はサポート対象外です。
 - **報告対象となる脆弱性（In Scope）**:
   - WebSocket のオリジン検証回避（CSWSH）

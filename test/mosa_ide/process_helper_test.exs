@@ -2,6 +2,7 @@ defmodule MosaIde.ProcessHelperTest do
   use ExUnit.Case, async: true
 
   import Bitwise
+  import ExUnit.CaptureLog
 
   alias MosaIde.ProcessHelper
 
@@ -121,6 +122,154 @@ defmodule MosaIde.ProcessHelperTest do
       assert :ok == ProcessHelper.safe_close_port(port)
       assert :ok == ProcessHelper.force_stop_port(nil, nil)
       assert :ok == ProcessHelper.safe_close_port(nil)
+    end
+
+    test "send_port_command/2 が稼働ポートへ送信し、閉じたポートや nil に対して {:error, :not_running} を返す" do
+      cat_bin = System.find_executable("cat")
+      assert is_binary(cat_bin)
+
+      assert {:ok, port} = ProcessHelper.safe_open_port(cat_bin, [:binary, :stderr_to_stdout])
+      assert :ok == ProcessHelper.send_port_command(port, "hello\n")
+
+      assert :ok == ProcessHelper.safe_close_port(port)
+      assert {:error, :not_running} == ProcessHelper.send_port_command(port, "hello\n")
+      assert {:error, :not_running} == ProcessHelper.send_port_command(nil, "hello\n")
+    end
+  end
+
+  describe "文字列・バイナリ・consult 応答整形ヘルパー" do
+    test "sanitize_utf8/1・binary_starts_with?/2・binary_ends_with?/2 が正しく動作する" do
+      assert ProcessHelper.sanitize_utf8("日本語 OK") == "日本語 OK"
+      assert ProcessHelper.sanitize_utf8(<<"abc", 0xFF, 0xFE, "def">>) == "abc\uFFFDdef"
+
+      assert ProcessHelper.binary_starts_with?(<<"trace, (", 0xE8, 0xA6>>, "trace, (")
+      refute ProcessHelper.binary_starts_with?("tr", "trace")
+      assert ProcessHelper.binary_ends_with?("hello\n?- ", "?- ")
+      refute ProcessHelper.binary_ends_with?("?", "?- ")
+    end
+
+    test "format_consult_reply/1 が成功出力（改行あり・なし）と失敗メッセージを正しく整形する" do
+      assert {:ok, ""} == ProcessHelper.format_consult_reply("true.")
+      assert {:ok, "loaded"} == ProcessHelper.format_consult_reply("loaded\ntrue.")
+      assert {:ok, "inline"} == ProcessHelper.format_consult_reply("inlinetrue.")
+
+      assert {:error, {:consult_failed, "コードの読み込みに失敗しました。"}} ==
+               ProcessHelper.format_consult_reply("false.")
+
+      assert {:error, {:consult_failed, "syntax error"}} ==
+               ProcessHelper.format_consult_reply("syntax error\nfalse.")
+
+      assert {:error, {:consult_failed, "コードの読み込みに失敗しました。"}} ==
+               ProcessHelper.format_consult_reply("   \nfalse.")
+
+      assert {:error, {:consult_failed, "unknown error"}} ==
+               ProcessHelper.format_consult_reply("unknown error")
+    end
+  end
+
+  describe "mosa 起動検証・作業ディレクトリ・safe_call ヘルパー" do
+    test "resolve_mosa_bin/1 と prepare_work_dir/2 がオプション検証と一時ディレクトリ管理を行う" do
+      assert {:ok, tmp_dir} = ProcessHelper.create_temp_dir("mosa_helper_opts")
+      on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
+      fake_bin = Path.join(tmp_dir, "mosa")
+      File.write!(fake_bin, "#!/bin/sh\necho 'mosa 0.5.2'\n")
+      File.chmod!(fake_bin, 0o755)
+
+      assert {:ok, ^fake_bin} = ProcessHelper.resolve_mosa_bin(mosa_bin: fake_bin)
+      assert {:error, :invalid_mosa_bin} = ProcessHelper.resolve_mosa_bin(mosa_bin: 123)
+
+      assert {:ok, auto_dir, true} = ProcessHelper.prepare_work_dir([], "mosa_helper_wd")
+      on_exit(fn -> File.rm_rf!(auto_dir) end)
+      assert File.dir?(auto_dir)
+
+      assert {:ok, ^tmp_dir, false} =
+               ProcessHelper.prepare_work_dir([work_dir: tmp_dir], "mosa_helper_wd")
+
+      missing_dir = Path.join(tmp_dir, "missing")
+
+      assert {:error, {:invalid_work_dir, ^missing_dir}} =
+               ProcessHelper.prepare_work_dir([work_dir: missing_dir], "mosa_helper_wd")
+
+      assert {:error, :invalid_options} =
+               ProcessHelper.prepare_work_dir([work_dir: ""], "mosa_helper_wd")
+    end
+
+    test "verify_mosa_version/2 と open_mosa_port/2 が正常起動・異常系を適切にハンドリングする" do
+      assert {:ok, tmp_dir} = ProcessHelper.create_temp_dir("mosa_helper_boot")
+      on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
+      ok_bin = Path.join(tmp_dir, "ok_mosa")
+
+      File.write!(ok_bin, """
+      #!/bin/sh
+      if [ "$1" = "--version" ]; then
+        echo "mosa 0.5.2"
+        exit 0
+      fi
+      printf '?- '
+      exec sleep 30
+      """)
+
+      File.chmod!(ok_bin, 0o755)
+
+      deadline = System.monotonic_time(:millisecond) + 3_000
+      assert :ok == ProcessHelper.verify_mosa_version(ok_bin, deadline)
+
+      assert {:ok, port, os_pid} =
+               ProcessHelper.open_mosa_port(
+                 %{mosa_bin: ok_bin, lang: "C", heap_max_mib: 64, work_dir: tmp_dir},
+                 deadline
+               )
+
+      assert is_port(port)
+      assert is_integer(os_pid)
+      assert :ok == ProcessHelper.force_stop_port(port, os_pid)
+
+      bad_ver_bin = Path.join(tmp_dir, "bad_ver_mosa")
+      File.write!(bad_ver_bin, "#!/bin/sh\necho 'mosa 9.9.9'\n")
+      File.chmod!(bad_ver_bin, 0o755)
+
+      assert {:error, {:unsupported_version, "mosa 9.9.9"}} =
+               ProcessHelper.verify_mosa_version(bad_ver_bin, deadline)
+
+      early_exit_bin = Path.join(tmp_dir, "early_exit_mosa")
+      File.write!(early_exit_bin, "#!/bin/sh\nexit 3\n")
+      File.chmod!(early_exit_bin, 0o755)
+
+      assert {:error, {:startup_exited, 3}} =
+               ProcessHelper.open_mosa_port(
+                 %{mosa_bin: early_exit_bin, lang: "C", heap_max_mib: 64, work_dir: tmp_dir},
+                 deadline
+               )
+    end
+
+    test "safe_call/4 が想定停止では無ログでフォールバックし、想定外終了では警告ログを記録する" do
+      {stopped_pid, ref} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^ref, :process, ^stopped_pid, :normal}
+
+      silent_log =
+        capture_log(fn ->
+          assert {:error, :not_running} ==
+                   ProcessHelper.safe_call(stopped_pid, :ping, {:error, :not_running}, "TestMod")
+        end)
+
+      assert silent_log == ""
+
+      crashing_pid =
+        spawn(fn ->
+          receive do
+            {:"$gen_call", _from, _req} -> exit(:boom_bug)
+          end
+        end)
+
+      warn_log =
+        capture_log(fn ->
+          assert :fallback ==
+                   ProcessHelper.safe_call(crashing_pid, {:op, 1}, :fallback, "TestMod")
+        end)
+
+      assert warn_log =~ "TestMod call :op exited unexpectedly: :boom_bug"
     end
   end
 

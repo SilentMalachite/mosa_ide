@@ -81,6 +81,10 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
   - Step 5-1b: `lib/mosa_ide/test_runner.ex` / `test/mosa_ide/test_runner_test.exs`（`mosatest` 非同期隔離実行・出力パース・強制停止制御）
   - Step 5-1c: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（テスト実行 UI・結果一覧パネル統合と結合テスト）
   - レビュー対応: `lib/mosa_ide/process_helper.ex` / `test/mosa_ide/process_helper_test.exs`（共通 Port 制御・乱数 `0o700` 一時ディレクトリ・検証ヘルパー抽出）、`MosaBinTest` タグ分離、`EditorLive` スクロール／実行中ガード／セッション起動エラー文言改善、コミュニティ・セキュリティ文書整合
-- [ ] **デバッガの可視化**: `mosa` のデバッガ出力（`Call`, `Exit`, `Redo`, `Fail`）をパースし、ステップ実行ボタンとトレース履歴を UI 化する
+- [x] **デバッガの可視化**: `mosa` のデバッガ出力（`Call`, `Exit`, `Redo`, `Fail`）をパースし、ステップ実行ボタンとトレース履歴を UI 化する
+  - Step 5-2a: `lib/mosa_ide/trace_parser.ex` / `test/mosa_ide/trace_parser_test.exs`（日英両ロケール対応のデバッガポート・ゴールスタック・プロンプト・選択点パーサー）
+  - Step 5-2b: `lib/mosa_ide/debug_session.ex` / `test/mosa_ide/debug_session_test.exs`（`mosa` 対話デバッグセッション制御・ステップ実行・選択点待機・異常時復旧）
+  - Step 5-2c: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（デバッガタブ・ステップ実行操作バー・トレース履歴・ゴールスタック・選択点 UI 統合と結合テスト）
+  - レビュー対応: `TraceParser` / `QueryNormalizer` の選択点自由変数照合・ISO 16進／8進エスケープ対応、`DebugSession` のマルチバイト UTF-8 エコー境界保護・選択点再同期、`ProcessHelper` への共通処理集約（`Session` / `DebugSession` / `TraceParser` / `TestRunner`）、`EditorLive` のリープ（`l`）・クリア抑止・自動スクロール・停止中エラー状態整合・確定ピリオド結合、`README` / `SECURITY.md` 整合
 - [ ] **ビルド連携**: `mosac` を呼び出してネイティブ実行ファイルを出力する機能を追加する
 - [ ] **入力補完**: `mosa-prolog` の組み込み述語および標準ライブラリ定義をエディタの補完辞書に登録する

@@ -3,22 +3,38 @@ defmodule MosaIdeWeb.EditorLive do
   Mosa-Prolog Web IDE のメインエディタ画面（LiveView）。
 
   左ペインに Monaco Editor を用いたコードエディタ、右ペイン上部にクエリ入力欄、
-  右ペイン下部に「出力結果 / テスト結果」の切り替えタブを配置する。
-  文字入力はクライアント側で完結させ、クエリ実行・`mosatest` テスト実行の送信操作時のみ
-  サーバーへイベントを通知する。
+  右ペイン下部に「出力結果 / テスト結果 / デバッガ」の切り替えタブを配置する。
+  文字入力はクライアント側で完結させ、クエリ実行・`mosatest` テスト実行・
+  ステップデバッグの操作時のみサーバーへイベントを通知する。
   """
   use MosaIdeWeb, :live_view
 
   require Logger
 
-  alias MosaIde.{Session, TestRunner}
+  alias MosaIde.{DebugSession, ProcessHelper, Session, TestRunner, TraceParser}
 
-  # クエリ入力・コードサイズ・出力履歴の安全上限
+  # クエリ入力・コードサイズ・出力・トレース履歴の安全上限
   @max_query_length 4_096
   @max_query_bytes 65_536
   @max_code_bytes 262_144
   @max_outputs 100
+  @max_trace_entries 200
+  @max_debug_output_lines 200
   @editor_storage_key "mosa_ide:editor:main.pl"
+
+  @debug_step_commands %{
+    "creep" => :creep,
+    "skip" => :skip,
+    "leap" => :leap,
+    "fail" => :fail,
+    "retry" => :retry,
+    "nodebug" => :nodebug,
+    "abort" => :abort,
+    "goals" => :goals,
+    "write" => :write,
+    "next_solution" => :next_solution,
+    "accept_solution" => :accept_solution
+  }
 
   # エディタ初期表示用のサンプルコード（親子・祖父母関係）
   @initial_code """
@@ -53,6 +69,18 @@ defmodule MosaIdeWeb.EditorLive do
       |> assign(:test_result, nil)
       |> assign(:test_error, nil)
       |> assign(:test_run_seq, 0)
+      |> assign(:debug_form, to_form(%{"expression" => "grandparent(alice, Who)."}, as: :debug))
+      |> assign(:debug_session_pid, nil)
+      |> assign(:debug_session_ref, nil)
+      |> assign(:debug_phase, :idle)
+      |> assign(:debug_busy?, false)
+      |> assign(:debug_query, nil)
+      |> assign(:debug_entries, [])
+      |> assign(:debug_total_steps, 0)
+      |> assign(:debug_goal_stack, [])
+      |> assign(:debug_output_lines, [])
+      |> assign(:debug_error, nil)
+      |> assign(:debug_run_seq, 0)
       |> stream(:outputs, [], dom_id: &"output-entry-#{&1.id}")
 
     # 静的レンダリング（connected? == false）では外部プロセスを起動せず、WebSocket 接続後のみセッションを開始する
@@ -70,9 +98,14 @@ defmodule MosaIdeWeb.EditorLive do
   def terminate(_reason, socket) do
     _ = cancel_async(socket, :run_execution)
     _ = cancel_async(socket, :run_tests)
+    _ = cancel_async(socket, :run_debug)
 
     if is_pid(socket.assigns[:session_pid]) do
       Session.stop(socket.assigns.session_pid)
+    end
+
+    if is_pid(socket.assigns[:debug_session_pid]) do
+      DebugSession.stop(socket.assigns.debug_session_pid)
     end
 
     :ok
@@ -219,13 +252,43 @@ defmodule MosaIdeWeb.EditorLive do
                   </button>
                 </div>
               </.form>
+
+              <.form
+                for={@debug_form}
+                id="debug-start-form"
+                phx-submit="start_debug"
+                class="mt-2 flex flex-wrap items-center gap-2"
+              >
+                <input
+                  type="hidden"
+                  id="debug-code"
+                  name={@debug_form[:code].name}
+                  value={@initial_code}
+                  phx-update="ignore"
+                />
+                <input
+                  type="hidden"
+                  id="debug-expression"
+                  name={@debug_form[:expression].name}
+                  value={@query_form[:expression].value}
+                />
+                <button
+                  type="submit"
+                  id="start-debug-button"
+                  disabled={@debug_busy?}
+                  aria-busy={to_string(@debug_busy?)}
+                  class="btn btn-accent btn-outline min-h-11"
+                >
+                  {if @debug_busy?, do: "デバッグ処理中...", else: "ステップデバッグ開始"}
+                </button>
+              </.form>
             </section>
 
             <section
               aria-labelledby="results-pane-heading"
               class="flex flex-1 min-h-0 flex-col rounded-box border border-base-300 bg-base-100 shadow-sm"
             >
-              <h2 id="results-pane-heading" class="sr-only">出力結果とテスト結果</h2>
+              <h2 id="results-pane-heading" class="sr-only">出力結果・テスト結果・デバッガ</h2>
 
               <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-base-300 px-4 py-2">
                 <div
@@ -272,6 +335,29 @@ defmodule MosaIdeWeb.EditorLive do
                       class={["badge badge-xs", test_status_badge_class(@test_status)]}
                     >
                       {test_status_label(@test_status, @test_result)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    id="tab-debug"
+                    role="tab"
+                    tabindex={if @active_tab == :debug, do: "0", else: "-1"}
+                    aria-selected={to_string(@active_tab == :debug)}
+                    aria-controls="debug-panel"
+                    phx-click="switch_tab"
+                    phx-value-tab="debug"
+                    class={[
+                      "tab min-h-11 sm:min-h-8 gap-1.5 font-semibold",
+                      @active_tab == :debug && "tab-active"
+                    ]}
+                  >
+                    <span>デバッガ</span>
+                    <span
+                      :if={@debug_phase != :idle or @debug_busy?}
+                      id="debug-tab-badge"
+                      class={["badge badge-xs", debug_badge_class(@debug_phase, @debug_busy?)]}
+                    >
+                      {debug_status_label(@debug_phase, @debug_busy?)}
                     </span>
                   </button>
                 </div>
@@ -326,6 +412,17 @@ defmodule MosaIdeWeb.EditorLive do
                     type="button"
                     id="clear-test-results-button"
                     phx-click="clear_test_results"
+                    class="btn btn-ghost btn-xs min-h-11 sm:min-h-8"
+                  >
+                    クリア
+                  </button>
+
+                  <button
+                    :if={@active_tab == :debug}
+                    type="button"
+                    id="clear-debug-button"
+                    phx-click="clear_debug"
+                    disabled={@debug_busy? or @debug_phase in [:paused, :awaiting_choice]}
                     class="btn btn-ghost btn-xs min-h-11 sm:min-h-8"
                   >
                     クリア
@@ -498,6 +595,261 @@ defmodule MosaIdeWeb.EditorLive do
                   </div>
                 </div>
               </div>
+
+              <div
+                id="debug-panel"
+                phx-hook=".DebugAutoScroll"
+                role="tabpanel"
+                tabindex="0"
+                aria-labelledby="tab-debug"
+                aria-busy={to_string(@debug_busy?)}
+                hidden={@active_tab != :debug}
+                class={[
+                  "flex-1 min-h-0 overflow-y-auto p-4 text-sm space-y-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50",
+                  @active_tab != :debug && "hidden"
+                ]}
+              >
+                <div
+                  id="debug-controls"
+                  class="space-y-2 rounded-box border border-base-300 bg-base-200/70 p-3"
+                >
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span
+                      id="debug-status-badge"
+                      class={["badge badge-sm", debug_badge_class(@debug_phase, @debug_busy?)]}
+                    >
+                      {debug_status_label(@debug_phase, @debug_busy?)}
+                    </span>
+                    <span
+                      :if={@debug_query}
+                      id="debug-current-query"
+                      class="font-mono text-xs opacity-80"
+                    >
+                      ?- {@debug_query}
+                    </span>
+                    <span
+                      :if={@debug_busy?}
+                      id="debug-running-spinner"
+                      class="loading loading-spinner loading-xs text-info"
+                      aria-hidden="true"
+                    ></span>
+                  </div>
+
+                  <div :if={@debug_phase == :paused} class="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      id="debug-step-creep"
+                      phx-click="debug_step"
+                      phx-value-command="creep"
+                      disabled={@debug_busy?}
+                      class="btn btn-primary btn-xs min-h-11 sm:min-h-8"
+                    >
+                      ステップ (c)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-skip"
+                      phx-click="debug_step"
+                      phx-value-command="skip"
+                      disabled={@debug_busy?}
+                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      スキップ (s)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-leap"
+                      phx-click="debug_step"
+                      phx-value-command="leap"
+                      disabled={@debug_busy?}
+                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      リープ (l)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-retry"
+                      phx-click="debug_step"
+                      phx-value-command="retry"
+                      disabled={@debug_busy?}
+                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      リトライ (r)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-fail"
+                      phx-click="debug_step"
+                      phx-value-command="fail"
+                      disabled={@debug_busy?}
+                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      強制失敗 (f)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-goals"
+                      phx-click="debug_step"
+                      phx-value-command="goals"
+                      disabled={@debug_busy?}
+                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      スタック (g)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-write"
+                      phx-click="debug_step"
+                      phx-value-command="write"
+                      disabled={@debug_busy?}
+                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      展開 (w)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-nodebug"
+                      phx-click="debug_step"
+                      phx-value-command="nodebug"
+                      disabled={@debug_busy?}
+                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      続行 (n)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-abort"
+                      phx-click="debug_step"
+                      phx-value-command="abort"
+                      disabled={@debug_busy?}
+                      class="btn btn-warning btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      中断 (a)
+                    </button>
+                  </div>
+
+                  <div
+                    :if={@debug_phase == :awaiting_choice}
+                    class="flex flex-wrap items-center gap-1.5"
+                  >
+                    <button
+                      type="button"
+                      id="debug-step-next-solution"
+                      phx-click="debug_step"
+                      phx-value-command="next_solution"
+                      disabled={@debug_busy?}
+                      class="btn btn-primary btn-xs min-h-11 sm:min-h-8"
+                    >
+                      次の解 (;)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-accept-solution"
+                      phx-click="debug_step"
+                      phx-value-command="accept_solution"
+                      disabled={@debug_busy?}
+                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      解を確定 (Enter)
+                    </button>
+                    <button
+                      type="button"
+                      id="debug-step-abort"
+                      phx-click="debug_step"
+                      phx-value-command="abort"
+                      disabled={@debug_busy?}
+                      class="btn btn-warning btn-outline btn-xs min-h-11 sm:min-h-8"
+                    >
+                      中断 (a)
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  :if={@debug_error}
+                  id="debug-error-alert"
+                  role="alert"
+                  class="alert alert-error text-sm"
+                >
+                  <span>{@debug_error}</span>
+                </div>
+
+                <div
+                  :if={
+                    @debug_phase == :idle and not @debug_busy? and @debug_entries == [] and
+                      @debug_output_lines == [] and is_nil(@debug_error)
+                  }
+                  id="debug-empty-state"
+                  class="space-y-2 text-base-content/70"
+                >
+                  <p>
+                    「ステップデバッグ開始」を押すと、<code>mosa</code>
+                    のトレース実行履歴（Call / Exit / Redo / Fail / Exception）を
+                    1 ステップずつ確認できます。
+                  </p>
+                </div>
+
+                <div
+                  :if={@debug_goal_stack != []}
+                  id="debug-goal-stack"
+                  class="rounded-box border border-info/40 bg-info/10 p-3 space-y-1.5"
+                >
+                  <h3 class="text-xs font-semibold text-info">ゴールスタック（開いているゴール）</h3>
+                  <ul class="space-y-1 font-mono text-xs">
+                    <li
+                      :for={frame <- @debug_goal_stack}
+                      class="flex items-baseline gap-2 break-all"
+                    >
+                      <span class="badge badge-ghost badge-xs">({frame.depth})</span>
+                      <span>{frame.goal}</span>
+                    </li>
+                  </ul>
+                </div>
+
+                <div :if={@debug_entries != []} class="space-y-2">
+                  <div class="flex items-center justify-between text-xs text-base-content/70">
+                    <span>トレース履歴（合計 {@debug_total_steps} ステップ）</span>
+                    <span :if={@debug_total_steps > max_trace_entries()}>
+                      最新 {max_trace_entries()} 件を表示中
+                    </span>
+                  </div>
+
+                  <ul id="debug-trace-list" class="space-y-1.5 font-mono text-xs">
+                    <li
+                      :for={entry <- @debug_entries}
+                      id={"debug-trace-entry-#{entry.step}"}
+                      data-current={
+                        to_string(@debug_phase == :paused and entry.step == @debug_total_steps)
+                      }
+                      style={"padding-left: #{min(max(entry.depth - 1, 0), 8) * 12 + 8}px"}
+                      class={[
+                        "flex flex-wrap items-center gap-2 rounded-box border border-base-300 bg-base-200/40 py-1.5 pr-3",
+                        (@debug_phase == :paused and entry.step == @debug_total_steps) &&
+                          "ring-1 ring-primary bg-primary/10 border-primary/50"
+                      ]}
+                    >
+                      <span class="text-base-content/50">#{entry.step}</span>
+                      <span class={["badge badge-xs", debug_port_badge_class(entry.port)]}>
+                        {TraceParser.port_label_ja(entry.port)} ({TraceParser.port_label(entry.port)})
+                      </span>
+                      <span class="text-base-content/70">({entry.depth})</span>
+                      <span class="break-all">{entry.goal}</span>
+                    </li>
+                  </ul>
+                </div>
+
+                <div
+                  :if={@debug_output_lines != []}
+                  id="debug-output-section"
+                  class="rounded-box border border-base-300 bg-base-200/50 p-3 space-y-1"
+                >
+                  <h3 class="text-xs font-semibold text-base-content/70">出力・結果</h3>
+                  <pre
+                    id="debug-output-body"
+                    class="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs"
+                  >{Enum.join(@debug_output_lines, "\n")}</pre>
+                </div>
+              </div>
             </section>
           </div>
         </div>
@@ -530,11 +882,19 @@ defmodule MosaIdeWeb.EditorLive do
               const currentCode = this.getCurrentCode()
               if (currentCode === null) return
 
-              for (const inputId of ["prolog-code", "test-code"]) {
+              for (const inputId of ["prolog-code", "test-code", "debug-code"]) {
                 const codeInput = document.getElementById(inputId)
                 if (codeInput) {
                   codeInput.value = currentCode
                 }
+              }
+            }
+
+            this.syncDebugExpression = () => {
+              const queryInput = document.getElementById("prolog-query")
+              const debugExprInput = document.getElementById("debug-expression")
+              if (queryInput && debugExprInput) {
+                debugExprInput.value = queryInput.value
               }
             }
 
@@ -557,9 +917,13 @@ defmodule MosaIdeWeb.EditorLive do
 
             // LiveView の submit ハンドラより先に発火させて隠しフィールドへ最新コードを入れる
             this.onDocumentSubmit = (ev) => {
-              if (ev.target && (ev.target.id === "query-form" || ev.target.id === "test-runner-form")) {
+              const id = ev.target && ev.target.id
+              if (id === "query-form" || id === "test-runner-form" || id === "debug-start-form") {
                 this.saveNow()
                 this.syncCodeInput()
+                if (id === "debug-start-form") {
+                  this.syncDebugExpression()
+                }
               }
             }
 
@@ -596,6 +960,7 @@ defmodule MosaIdeWeb.EditorLive do
             }
 
             this.syncCodeInput()
+            this.syncDebugExpression()
             this.el.addEventListener("lme:editor_mounted", this.onEditorMounted)
             document.addEventListener("submit", this.onDocumentSubmit, true)
             window.addEventListener("pagehide", this.saveNow)
@@ -676,6 +1041,64 @@ defmodule MosaIdeWeb.EditorLive do
             if (this.visibilityObserver) {
               this.visibilityObserver.disconnect()
               this.visibilityObserver = null
+            }
+          }
+        }
+      </script>
+
+      <script :type={Phoenix.LiveView.ColocatedHook} name=".DebugAutoScroll">
+        // トレース履歴の追記やデバッガタブ復帰時に現在停止行または最下部へ自動スクロールする
+        export default {
+          mounted() {
+            this.scrollRaf = null
+
+            this.scrollToLatest = () => {
+              if (this.el.hidden || this.el.classList.contains("hidden")) return
+              const current = this.el.querySelector('[data-current="true"]')
+              if (current && typeof current.scrollIntoView === "function") {
+                current.scrollIntoView({ block: "nearest" })
+              } else {
+                this.el.scrollTop = this.el.scrollHeight
+              }
+            }
+
+            this.scheduleScroll = () => {
+              if (this.scrollRaf) window.cancelAnimationFrame(this.scrollRaf)
+              this.scrollRaf = window.requestAnimationFrame(() => {
+                this.scrollRaf = null
+                this.scrollToLatest()
+              })
+            }
+
+            this.observer = new MutationObserver((mutations) => {
+              const hasRelevantChange = mutations.some(
+                (mutation) =>
+                  mutation.addedNodes.length > 0 ||
+                  mutation.attributeName === "data-current" ||
+                  mutation.attributeName === "hidden" ||
+                  mutation.attributeName === "class"
+              )
+              if (hasRelevantChange) {
+                this.scheduleScroll()
+              }
+            })
+
+            this.observer.observe(this.el, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ["data-current", "hidden", "class"]
+            })
+          },
+
+          destroyed() {
+            if (this.scrollRaf) {
+              window.cancelAnimationFrame(this.scrollRaf)
+              this.scrollRaf = null
+            }
+            if (this.observer) {
+              this.observer.disconnect()
+              this.observer = null
             }
           }
         }
@@ -775,6 +1198,10 @@ defmodule MosaIdeWeb.EditorLive do
     {:noreply, assign(socket, :active_tab, :tests)}
   end
 
+  def handle_event("switch_tab", %{"tab" => "debug"}, socket) do
+    {:noreply, assign(socket, :active_tab, :debug)}
+  end
+
   def handle_event("switch_tab", _params, socket) do
     {:noreply, socket}
   end
@@ -827,9 +1254,67 @@ defmodule MosaIdeWeb.EditorLive do
      |> assign(:has_outputs?, false)}
   end
 
+  def handle_event("start_debug", %{"debug" => debug_params}, socket) when is_map(debug_params) do
+    socket = assign(socket, :active_tab, :debug)
+
+    with {:ok, expression, code} <- extract_run_params(debug_params, socket.assigns.code),
+         :ok <- validate_query_length(expression),
+         :ok <- validate_code_size(code) do
+      handle_validated_start_debug(expression, code, socket)
+    else
+      {:error, :invalid_payload} ->
+        {:noreply, assign_debug_validation_error(socket, "不正なデバッグ開始リクエストを受信しました。")}
+
+      {:error, message} ->
+        {:noreply, assign_debug_validation_error(socket, message)}
+    end
+  end
+
+  def handle_event("start_debug", _params, socket) do
+    {:noreply,
+     socket
+     |> assign(:active_tab, :debug)
+     |> assign_debug_validation_error("不正なデバッグ開始リクエストを受信しました。")}
+  end
+
+  def handle_event("debug_step", %{"command" => cmd_str}, socket) when is_binary(cmd_str) do
+    case Map.fetch(@debug_step_commands, cmd_str) do
+      {:ok, command} ->
+        handle_validated_debug_step(command, socket)
+
+      :error ->
+        {:noreply, assign(socket, :debug_error, "不正なデバッグコマンドを受信しました。")}
+    end
+  end
+
+  def handle_event("debug_step", _params, socket) do
+    {:noreply, assign(socket, :debug_error, "不正なデバッグコマンドを受信しました。")}
+  end
+
+  def handle_event("clear_debug", _params, socket) do
+    # 実行中・一時停止中・選択点待機中は現在停止中のコンテキスト消失を防ぐためクリアを抑止する
+    if socket.assigns.debug_busy? or socket.assigns.debug_phase in [:paused, :awaiting_choice] do
+      {:noreply, socket}
+    else
+      {:noreply,
+       socket
+       |> assign(:debug_phase, :idle)
+       |> assign(:debug_query, nil)
+       |> assign(:debug_entries, [])
+       |> assign(:debug_total_steps, 0)
+       |> assign(:debug_goal_stack, [])
+       |> assign(:debug_output_lines, [])
+       |> assign(:debug_error, nil)}
+    end
+  end
+
   @impl true
   def handle_event("reset_session", _params, socket) do
-    was_running? = socket.assigns.status == :running or socket.assigns.test_status == :running
+    was_running? =
+      socket.assigns.status == :running or
+        socket.assigns.test_status == :running or
+        socket.assigns.debug_busy?
+
     was_test_running? = socket.assigns.test_status == :running
 
     socket =
@@ -838,6 +1323,7 @@ defmodule MosaIdeWeb.EditorLive do
       |> cancel_async(:run_execution)
       |> update(:run_seq, &(&1 + 1))
       |> maybe_cancel_running_tests(was_test_running?)
+      |> reset_debug_state()
       |> restart_or_reset_session()
       |> stream(:outputs, [], reset: true)
       |> assign(:has_outputs?, false)
@@ -992,39 +1478,60 @@ defmodule MosaIdeWeb.EditorLive do
     end
   end
 
-  @impl true
-  def handle_info({:DOWN, ref, :process, pid, reason}, socket) do
-    if socket.assigns.session_pid == pid and socket.assigns.session_ref == ref do
-      if reason != :normal do
-        Logger.warning("MosaIde.Session プロセスが終了しました: #{inspect(reason)}")
-      end
+  def handle_async(:run_debug, {:exit, {:shutdown, :cancel}}, socket) do
+    {:noreply, socket}
+  end
 
-      error_message = format_session_error(reason)
-      was_running? = socket.assigns.status == :running
-      running_query = socket.assigns.running_query || ""
+  def handle_async(
+        :run_debug,
+        {:ok, {seq, _op, _result}},
+        %{assigns: %{debug_run_seq: current_seq}} = socket
+      )
+      when seq != current_seq do
+    {:noreply, socket}
+  end
 
-      socket =
-        socket
-        |> clear_flash()
-        |> assign(:session_pid, nil)
-        |> assign(:session_ref, nil)
-        |> assign(:status, :error)
-        |> assign(:session_error, error_message)
+  def handle_async(
+        :run_debug,
+        {:ok, {seq, op, {:ok, step_result}}},
+        %{assigns: %{debug_run_seq: seq}} = socket
+      ) do
+    {:noreply, apply_debug_step_result(socket, op, step_result)}
+  end
 
-      socket =
-        if was_running? do
-          socket
-          |> cancel_async(:run_execution)
-          |> update(:run_seq, &(&1 + 1))
-          |> assign(:running_query, nil)
-          |> append_output(%{kind: :error, query: running_query, body: error_message})
-        else
-          socket
-        end
+  def handle_async(
+        :run_debug,
+        {:ok, {seq, _op, {:error, reason}}},
+        %{assigns: %{debug_run_seq: seq}} = socket
+      ) do
+    {:noreply, apply_debug_step_error(socket, reason)}
+  end
 
-      {:noreply, socket}
+  def handle_async(:run_debug, {:exit, reason}, socket) do
+    if socket.assigns.debug_busy? do
+      Logger.warning("EditorLive のデバッグ非同期タスクが異常終了しました: #{inspect(reason)}")
+
+      {:noreply,
+       socket
+       |> assign(:debug_busy?, false)
+       |> assign(:debug_phase, :error)
+       |> assign(:debug_error, "デバッグ処理中に予期しないエラーが発生しました。")}
     else
       {:noreply, socket}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, pid, reason}, socket) do
+    cond do
+      socket.assigns.session_pid == pid and socket.assigns.session_ref == ref ->
+        {:noreply, handle_session_down(socket, reason)}
+
+      socket.assigns.debug_session_pid == pid and socket.assigns.debug_session_ref == ref ->
+        {:noreply, handle_debug_session_down(socket, reason)}
+
+      true ->
+        {:noreply, socket}
     end
   end
 
@@ -1256,11 +1763,17 @@ defmodule MosaIdeWeb.EditorLive do
     |> assign(:next_output_id, id + 1)
   end
 
-  # 巨大バイナリを O(1) で弾きつつ、バイト数上限と文字数上限を個別に判定する
+  # 巨大バイナリを O(1) で弾きつつ、UTF-8 妥当性・ヌルバイト・文字数上限を順に判定する
   defp validate_query_length(expression) do
     cond do
       byte_size(expression) > @max_query_bytes ->
         {:error, "クエリのデータサイズが大きすぎます（最大 64 KB まで）。"}
+
+      not String.valid?(expression) ->
+        {:error, "無効な UTF-8 文字列が含まれています。"}
+
+      String.contains?(expression, <<0>>) ->
+        {:error, "クエリに利用できない制御文字が含まれています。"}
 
       String.length(expression) > @max_query_length ->
         {:error, "クエリが長すぎます（最大 #{@max_query_length} 文字まで）。"}
@@ -1274,7 +1787,11 @@ defmodule MosaIdeWeb.EditorLive do
     if byte_size(code) > @max_code_bytes do
       {:error, "コードのデータサイズが大きすぎます（最大 256 KB まで）。"}
     else
-      :ok
+      case ProcessHelper.validate_source_code(code) do
+        :ok -> :ok
+        {:error, :invalid_utf8} -> {:error, "無効な UTF-8 文字列が含まれています。"}
+        {:error, :invalid_source} -> {:error, "ソースコードに利用できない制御文字が含まれています。"}
+      end
     end
   end
 
@@ -1298,6 +1815,9 @@ defmodule MosaIdeWeb.EditorLive do
 
   defp format_execution_error(:invalid_utf8),
     do: "無効な UTF-8 文字列が含まれています。"
+
+  defp format_execution_error(:invalid_query),
+    do: "クエリに利用できない制御文字が含まれています。"
 
   defp format_execution_error(:invalid_source),
     do: "ソースコードに利用できない制御文字が含まれています。"
@@ -1451,4 +1971,409 @@ defmodule MosaIdeWeb.EditorLive do
   defp test_status_badge_class(:failed), do: "badge-error"
   defp test_status_badge_class(:no_tests), do: "badge-warning"
   defp test_status_badge_class(:error), do: "badge-error"
+
+  # デバッガ操作用ヘルパー群
+  defp handle_validated_start_debug(expression, code, socket) do
+    if socket.assigns.debug_busy? do
+      {:noreply,
+       assign(
+         socket,
+         :debug_error,
+         "現在デバッグ処理を実行中です。完了を待つか「停止 / リセット」を押してください。"
+       )}
+    else
+      trimmed = String.trim(expression)
+      socket = socket |> clear_flash() |> assign(:code, code)
+
+      if trimmed == "" do
+        {:noreply,
+         socket
+         |> assign_debug_validation_error("デバッグするクエリを入力してください（例: grandparent(alice, Who).）。")
+         |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))}
+      else
+        case ensure_debug_session(socket) do
+          {:ok, debug_pid, socket} ->
+            seq = socket.assigns.debug_run_seq + 1
+
+            {:noreply,
+             socket
+             |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))
+             |> assign(:debug_phase, :idle)
+             |> assign(:debug_busy?, true)
+             |> assign(:debug_query, trimmed)
+             |> assign(:debug_entries, [])
+             |> assign(:debug_total_steps, 0)
+             |> assign(:debug_goal_stack, [])
+             |> assign(:debug_output_lines, [])
+             |> assign(:debug_error, nil)
+             |> assign(:debug_run_seq, seq)
+             |> start_async(:run_debug, fn ->
+               {seq, :start, DebugSession.start_trace(debug_pid, code, trimmed)}
+             end)}
+
+          {:error, reason, socket} ->
+            {:noreply,
+             socket
+             |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))
+             |> assign(:debug_phase, :error)
+             |> assign(:debug_error, format_session_error(reason))}
+        end
+      end
+    end
+  end
+
+  defp handle_validated_debug_step(command, socket) do
+    cond do
+      socket.assigns.debug_busy? ->
+        {:noreply,
+         assign(
+           socket,
+           :debug_error,
+           "現在デバッグ処理を実行中です。完了を待つか「停止 / リセット」を押してください。"
+         )}
+
+      socket.assigns.debug_phase not in [:paused, :awaiting_choice] ->
+        {:noreply,
+         assign(
+           socket,
+           :debug_error,
+           "現在はデバッグ操作を実行できない状態です。まず「ステップデバッグ開始」を押してください。"
+         )}
+
+      true ->
+        case active_debug_session_pid(socket) do
+          {:ok, debug_pid} ->
+            seq = socket.assigns.debug_run_seq + 1
+
+            {:noreply,
+             socket
+             |> clear_flash()
+             |> assign(:debug_busy?, true)
+             |> assign(:debug_error, nil)
+             |> assign(:debug_run_seq, seq)
+             |> start_async(:run_debug, fn ->
+               {seq, command, DebugSession.step(debug_pid, command)}
+             end)}
+
+          :stopped ->
+            {:noreply, mark_debug_session_stopped(socket)}
+        end
+    end
+  end
+
+  defp ensure_debug_session(socket) do
+    case active_debug_session_pid(socket) do
+      {:ok, pid} ->
+        {:ok, pid, socket}
+
+      :stopped ->
+        socket = cleanup_stale_debug_monitor(socket)
+
+        case DebugSession.start(owner: self()) do
+          {:ok, pid} ->
+            ref = Process.monitor(pid)
+
+            {:ok, pid,
+             socket
+             |> assign(:debug_session_pid, pid)
+             |> assign(:debug_session_ref, ref)}
+
+          {:error, reason} ->
+            Logger.warning("MosaIde.DebugSession の起動に失敗しました: #{inspect(reason)}")
+            {:error, reason, socket}
+        end
+    end
+  end
+
+  defp active_debug_session_pid(%{assigns: %{debug_session_pid: pid}}) when is_pid(pid) do
+    if Process.alive?(pid), do: {:ok, pid}, else: :stopped
+  end
+
+  defp active_debug_session_pid(_socket), do: :stopped
+
+  defp cleanup_stale_debug_monitor(%{assigns: %{debug_session_ref: ref}} = socket)
+       when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+
+    socket
+    |> assign(:debug_session_pid, nil)
+    |> assign(:debug_session_ref, nil)
+  end
+
+  defp cleanup_stale_debug_monitor(socket) do
+    socket
+    |> assign(:debug_session_pid, nil)
+    |> assign(:debug_session_ref, nil)
+  end
+
+  defp mark_debug_session_stopped(
+         %{assigns: %{debug_session_pid: pid, debug_session_ref: ref}} = socket
+       )
+       when is_pid(pid) do
+    reason =
+      if is_reference(ref) do
+        Process.demonitor(ref)
+
+        receive do
+          {:DOWN, ^ref, :process, ^pid, down_reason} -> down_reason
+        after
+          0 -> nil
+        end
+      else
+        nil
+      end
+
+    error_message =
+      cond do
+        not is_nil(reason) ->
+          format_session_error(reason)
+
+        is_binary(socket.assigns.debug_error) ->
+          socket.assigns.debug_error
+
+        true ->
+          "デバッグセッションが停止しています。再度「ステップデバッグ開始」または「停止 / リセット」を押してください。"
+      end
+
+    socket
+    |> assign(:debug_session_pid, nil)
+    |> assign(:debug_session_ref, nil)
+    |> assign(:debug_phase, :error)
+    |> assign(:debug_busy?, false)
+    |> assign(:debug_error, error_message)
+  end
+
+  defp mark_debug_session_stopped(socket) do
+    socket
+    |> assign(:debug_phase, :error)
+    |> assign(:debug_busy?, false)
+    |> assign(
+      :debug_error,
+      socket.assigns.debug_error ||
+        "デバッグセッションが停止しています。再度「ステップデバッグ開始」または「停止 / リセット」を押してください。"
+    )
+  end
+
+  defp reset_debug_state(socket) do
+    socket =
+      socket
+      |> cancel_async(:run_debug)
+      |> update(:debug_run_seq, &(&1 + 1))
+
+    socket =
+      case socket.assigns.debug_session_pid do
+        pid when is_pid(pid) ->
+          # デバッガはオンデマンド起動方針のため、リセット時は再起動せず完全停止して資源を解放する
+          socket = cleanup_stale_debug_monitor(socket)
+          DebugSession.stop(pid)
+          socket
+
+        _nil ->
+          socket
+      end
+
+    socket
+    |> assign(:debug_phase, :idle)
+    |> assign(:debug_busy?, false)
+    |> assign(:debug_query, nil)
+    |> assign(:debug_entries, [])
+    |> assign(:debug_total_steps, 0)
+    |> assign(:debug_goal_stack, [])
+    |> assign(:debug_output_lines, [])
+    |> assign(:debug_error, nil)
+  end
+
+  defp apply_debug_step_result(socket, op, step_result) do
+    start_step = socket.assigns.debug_total_steps + 1
+
+    numbered_entries =
+      step_result.entries
+      |> Enum.with_index(start_step)
+      |> Enum.map(fn {entry, step_num} ->
+        %{
+          step: step_num,
+          port: entry.port,
+          depth: entry.depth,
+          goal: entry.goal,
+          leashed?: entry.leashed?
+        }
+      end)
+
+    next_total_steps = socket.assigns.debug_total_steps + length(numbered_entries)
+
+    next_entries =
+      (socket.assigns.debug_entries ++ numbered_entries)
+      |> Enum.take(-@max_trace_entries)
+
+    next_output_lines =
+      merge_debug_output_lines(
+        socket.assigns.debug_output_lines,
+        op,
+        step_result.output_lines
+      )
+      |> Enum.take(-@max_debug_output_lines)
+
+    next_goal_stack = if op == :goals, do: step_result.goal_stack, else: []
+
+    socket
+    |> assign(:debug_phase, step_result.status)
+    |> assign(:debug_busy?, false)
+    |> assign(:debug_entries, next_entries)
+    |> assign(:debug_total_steps, next_total_steps)
+    |> assign(:debug_goal_stack, next_goal_stack)
+    |> assign(:debug_output_lines, next_output_lines)
+    |> assign(:debug_error, nil)
+  end
+
+  # :accept_solution（Enter 確定）時に mosa が出力する単独ピリオド "." を直前の解出力行へ結合する
+  defp merge_debug_output_lines([], :accept_solution, ["." | rest]) do
+    rest
+  end
+
+  defp merge_debug_output_lines(existing, :accept_solution, ["." | rest])
+       when existing != [] do
+    {prefix, [last]} = Enum.split(existing, -1)
+    prefix ++ [last <> "." | rest]
+  end
+
+  defp merge_debug_output_lines(existing, _op, new_lines) do
+    existing ++ new_lines
+  end
+
+  defp apply_debug_step_error(socket, reason) do
+    keep_phase? =
+      case reason do
+        :invalid_command -> true
+        {:invalid_command, _cmd, _phase} -> true
+        _other -> false
+      end
+
+    socket =
+      socket
+      |> assign(:debug_busy?, false)
+      |> assign(:debug_error, format_debug_error(reason))
+
+    if keep_phase? do
+      socket
+    else
+      assign(socket, :debug_phase, :error)
+    end
+  end
+
+  defp assign_debug_validation_error(socket, message) do
+    socket = assign(socket, :debug_error, message)
+
+    if socket.assigns.debug_busy? or socket.assigns.debug_phase in [:paused, :awaiting_choice] do
+      socket
+    else
+      assign(socket, :debug_phase, :error)
+    end
+  end
+
+  defp handle_session_down(socket, reason) do
+    if reason != :normal do
+      Logger.warning("MosaIde.Session プロセスが終了しました: #{inspect(reason)}")
+    end
+
+    error_message = format_session_error(reason)
+    was_running? = socket.assigns.status == :running
+    running_query = socket.assigns.running_query || ""
+
+    socket =
+      socket
+      |> clear_flash()
+      |> assign(:session_pid, nil)
+      |> assign(:session_ref, nil)
+      |> assign(:status, :error)
+      |> assign(:session_error, error_message)
+
+    if was_running? do
+      socket
+      |> cancel_async(:run_execution)
+      |> update(:run_seq, &(&1 + 1))
+      |> assign(:running_query, nil)
+      |> append_output(%{kind: :error, query: running_query, body: error_message})
+    else
+      socket
+    end
+  end
+
+  defp handle_debug_session_down(socket, reason) do
+    if reason != :normal do
+      Logger.warning("MosaIde.DebugSession プロセスが終了しました: #{inspect(reason)}")
+    end
+
+    error_message = format_session_error(reason)
+    was_busy? = socket.assigns.debug_busy?
+
+    socket =
+      socket
+      |> clear_flash()
+      |> assign(:debug_session_pid, nil)
+      |> assign(:debug_session_ref, nil)
+      |> assign(:debug_phase, :error)
+      |> assign(:debug_busy?, false)
+      |> assign(:debug_error, error_message)
+
+    if was_busy? do
+      socket
+      |> cancel_async(:run_debug)
+      |> update(:debug_run_seq, &(&1 + 1))
+    else
+      socket
+    end
+  end
+
+  defp max_trace_entries, do: @max_trace_entries
+
+  defp debug_status_label(_phase, true), do: "実行中..."
+  defp debug_status_label(:idle, false), do: "待機中"
+  defp debug_status_label(:paused, false), do: "一時停止"
+  defp debug_status_label(:awaiting_choice, false), do: "次解待機"
+  defp debug_status_label(:completed, false), do: "完了"
+  defp debug_status_label(:aborted, false), do: "中断"
+  defp debug_status_label(:error, false), do: "エラー"
+
+  defp debug_badge_class(_phase, true), do: "badge-info"
+  defp debug_badge_class(:idle, false), do: "badge-ghost"
+  defp debug_badge_class(:paused, false), do: "badge-warning"
+  defp debug_badge_class(:awaiting_choice, false), do: "badge-info"
+  defp debug_badge_class(:completed, false), do: "badge-success"
+  defp debug_badge_class(:aborted, false), do: "badge-warning"
+  defp debug_badge_class(:error, false), do: "badge-error"
+
+  defp debug_port_badge_class(:call), do: "badge-info"
+  defp debug_port_badge_class(:exit), do: "badge-success"
+  defp debug_port_badge_class(:redo), do: "badge-warning"
+  defp debug_port_badge_class(:fail), do: "badge-error"
+  defp debug_port_badge_class(:exception), do: "badge-error"
+
+  defp format_debug_error(:invalid_command),
+    do: "不正なデバッグコマンドを受信しました。"
+
+  defp format_debug_error({:invalid_command, _cmd, :paused}),
+    do: "一時停止中に利用できないデバッグコマンドです。"
+
+  defp format_debug_error({:invalid_command, _cmd, :awaiting_choice}),
+    do: "選択点待機中に利用できないデバッグコマンドです。"
+
+  defp format_debug_error({:invalid_state, _phase}),
+    do: "現在はデバッグ操作を実行できない状態です。まず「ステップデバッグ開始」を押してください。"
+
+  defp format_debug_error(:busy),
+    do: "現在デバッグ処理を実行中です。完了を待つか「停止 / リセット」を押してください。"
+
+  defp format_debug_error(:not_running),
+    do: "デバッグセッションが停止しています。再度「ステップデバッグ開始」または「停止 / リセット」を押してください。"
+
+  defp format_debug_error(:timeout),
+    do: "デバッグ処理がタイムアウトしたため、デバッグセッションを再起動しました。"
+
+  defp format_debug_error(:reset),
+    do: "デバッグが中断され、セッションがリセットされました。"
+
+  defp format_debug_error({:process_exited, status}),
+    do: "Mosa デバッグプロセスが異常終了しました（終了コード: #{status}）。"
+
+  defp format_debug_error(reason), do: format_execution_error(reason)
 end

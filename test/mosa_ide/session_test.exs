@@ -90,6 +90,47 @@ defmodule MosaIde.SessionTest do
       assert {:error, :unterminated_comment} = Session.query(session, "X = 1 /* 未閉じ")
       assert {:error, :newline_in_quote} = Session.query(session, "X = 'a\nb'.")
       assert {:error, :multiple_goals} = Session.query(session, "X = 1. Y = 2.")
+      assert {:error, :invalid_utf8} = Session.query(session, <<"X = ", 0xFF, ".">>)
+      assert {:error, :invalid_query} = Session.query(session, "X = 'a\0b'.")
+      assert {:error, :unterminated_quote} = Session.query(session, "X = 0'\\\nY = injected.")
+
+      # 1 行目に構文エラーを含む複数行クエリでも単一行化され、2 行目が独立ゴールとして実行されないこと
+      assert {:ok, err_out} = Session.query(session, "X = (1 + ),\nassertz(injected_fact(1)).")
+      assert err_out =~ "構文エラー"
+      refute err_out =~ "?- "
+
+      assert {:ok, check_out} = Session.query(session, "injected_fact(X).")
+      assert check_out =~ "existence_error"
+    end
+
+    test "サブプロセスが非 UTF-8 バイト列を出力しても U+FFFD へサニタイズした有効な UTF-8 を返す" do
+      tmp_dir = create_tmp_dir!()
+      bad_utf8_mosa = Path.join(tmp_dir, "bad_utf8_mosa")
+
+      File.write!(bad_utf8_mosa, """
+      #!/bin/sh
+      if [ "$1" = "--version" ]; then
+        echo "mosa 0.5.2"
+        exit 0
+      fi
+      printf '?- '
+      IFS= read -r q_line
+      IFS= read -r _blank
+      IFS= read -r marker_line
+      marker=$(printf '%s' "$marker_line" | sed -n "s/.*'\\(__MOSA_IDE_SENTINEL_[0-9]*__\\)'.*/\\1/p")
+      printf '%s\\n' "$q_line"
+      printf 'bad\\377\\376end.\\n?- \\n%s\\n%s\\ntrue.\\n?- ' "$marker_line" "$marker"
+      exec sleep 30
+      """)
+
+      File.chmod!(bad_utf8_mosa, 0o755)
+
+      session =
+        start_supervised!({Session, mosa_bin: bad_utf8_mosa}, id: :bad_utf8_output_session)
+
+      assert {:ok, output} = Session.query(session, "X = 1.")
+      assert String.valid?(output)
+      assert output == "bad\uFFFDend."
     end
   end
 

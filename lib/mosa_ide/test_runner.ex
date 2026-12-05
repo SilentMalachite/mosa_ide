@@ -206,21 +206,9 @@ defmodule MosaIde.TestRunner do
   # 非 UTF-8 バイト列を置換文字（U+FFFD）へ置換して、JSON エンコード時のクラッシュを防ぐ
   defp normalize_text(binary) do
     binary
-    |> sanitize_utf8()
+    |> ProcessHelper.sanitize_utf8()
     |> String.replace("\r\n", "\n")
     |> String.replace("\r", "\n")
-  end
-
-  defp sanitize_utf8(binary) when is_binary(binary) do
-    if String.valid?(binary) do
-      binary
-    else
-      binary
-      |> String.chunk(:valid)
-      |> Enum.map_join(fn chunk ->
-        if String.valid?(chunk), do: chunk, else: "\uFFFD"
-      end)
-    end
   end
 
   defp combine_raw_output("", ""), do: ""
@@ -413,7 +401,7 @@ defmodule MosaIde.TestRunner do
              nil
            ) do
         {:ok, 0, buffer} ->
-          trimmed = buffer |> sanitize_utf8() |> String.trim()
+          trimmed = buffer |> ProcessHelper.sanitize_utf8() |> String.trim()
 
           if ProcessHelper.supported_version?(trimmed) do
             :ok
@@ -422,7 +410,9 @@ defmodule MosaIde.TestRunner do
           end
 
         {:ok, status, buffer} ->
-          {:error, {:unsupported_version, {status, buffer |> sanitize_utf8() |> String.trim()}}}
+          {:error,
+           {:unsupported_version,
+            {status, buffer |> ProcessHelper.sanitize_utf8() |> String.trim()}}}
 
         {:error, :output_overflow} ->
           {:error, {:unsupported_version, :output_too_large}}

@@ -3,19 +3,25 @@ defmodule MosaIde.QueryNormalizer do
   Prolog クエリ文字列を `mosa` REPL（`MOSA_TRANSCRIPT=1`）へ送信する前に正規化する純粋関数モジュールです。
 
   以下の前処理を単一パスで行います。
+  - 不正な UTF-8 バイト列およびヌルバイト（`<<0>>`）の事前拒否
   - 改行コード（`\\r\\n` / `\\r`）の `\\n` 統一
   - クォート外にある行末コメント（`% ...`）およびブロックコメント（`/* ... */`）の除去
   - シングルクォート（`'...'`）、ダブルクォート（`"..."`）、バッククォート（`` `...` ``）、
-    および文字コード記法（`0'a`, `0'%`, `0'''`, `0'\\'`, `0'.` 等）の保護
-  - クォート外の空行・コメント単独行の除去
-  - クォート内のエスケープされていない生改行の事前検出（`\` による継続行エスケープ `\\\n` は保持）
+    ISO 16進／8進エスケープ（`\\x<hex>\\` / `\\<octal>\\`）、
+    および文字コード記法（`0'a`, `0'%`, `0'''`, `0'\\'`, `0'.`, `0'\\x41\\` 等）の保護
+  - クォート外の空行・コメント単独行の除去と単一行連結（REPL 行単位エラー時の 2 行目以降独立実行を防止）
+  - クォート内のエスケープされていない生改行の事前検出（`\\` による継続行エスケープ `\\\\\\n` は ISO 規則に従い空文字へ畳み込み）
   - 閉じていないクォートおよび閉じていないブロックコメントの事前検出
   - 1 回の入力に含まれる複数ゴール（文末ピリオド後に別のゴールが続く入力）の事前検出
   - 末尾の文末ピリオド（`.`）の有無判定と自動補完（末尾が graphic 記号トークンの場合は `" ."` を補完）
   """
 
+  alias MosaIde.PrologLexer
+
   @type error_reason ::
-          :empty_query
+          :invalid_utf8
+          | :invalid_query
+          | :empty_query
           | :unterminated_quote
           | :unterminated_comment
           | :newline_in_quote
@@ -43,9 +49,11 @@ defmodule MosaIde.QueryNormalizer do
          }
 
   @doc """
-  Prolog クエリ文字列を正規化し、単一ゴールの末尾ピリオド付き文字列を返します。
+  Prolog クエリ文字列を正規化し、改行を含まない単一ゴールの末尾ピリオド付き文字列を返します。
 
   ## エラー
+  - `{:error, :invalid_utf8}` - 有効な UTF-8 でないバイト列を含む場合
+  - `{:error, :invalid_query}` - ヌルバイト（`<<0>>`）を含む場合
   - `{:error, :empty_query}` - 空白やコメントのみで有効なクエリが含まれない場合
   - `{:error, :unterminated_quote}` - シングルクォート・ダブルクォート・バッククォートが閉じていない場合
   - `{:error, :unterminated_comment}` - ブロックコメント `/* ... */` が閉じていない場合
@@ -54,28 +62,37 @@ defmodule MosaIde.QueryNormalizer do
   """
   @spec normalize(String.t()) :: {:ok, String.t()} | {:error, error_reason()}
   def normalize(query_string) when is_binary(query_string) do
-    normalized_newlines =
-      query_string
-      |> String.replace("\r\n", "\n")
-      |> String.replace("\r", "\n")
+    cond do
+      not String.valid?(query_string) ->
+        {:error, :invalid_utf8}
 
-    initial_acc = %{
-      lines: [],
-      line: [],
-      line_has_content?: false,
-      last_token: :none,
-      last_token_graphic?: false,
-      completed_goal?: false,
-      prev_ident?: false,
-      prev_graphic?: false
-    }
+      String.contains?(query_string, <<0>>) ->
+        {:error, :invalid_query}
 
-    case scan(normalized_newlines, :normal, initial_acc) do
-      {:ok, final_acc} ->
-        build_result(final_acc)
+      true ->
+        normalized_newlines =
+          query_string
+          |> String.replace("\r\n", "\n")
+          |> String.replace("\r", "\n")
 
-      {:error, _reason} = error ->
-        error
+        initial_acc = %{
+          lines: [],
+          line: [],
+          line_has_content?: false,
+          last_token: :none,
+          last_token_graphic?: false,
+          completed_goal?: false,
+          prev_ident?: false,
+          prev_graphic?: false
+        }
+
+        case scan(normalized_newlines, :normal, initial_acc) do
+          {:ok, final_acc} ->
+            build_result(final_acc)
+
+          {:error, _reason} = error ->
+            error
+        end
     end
   end
 
@@ -142,48 +159,25 @@ defmodule MosaIde.QueryNormalizer do
   end
 
   # 文字コード記法（直前が識別子/数字でない単語境界の 0' のみ対象）
-  # 0''' は 0' に続く ''（シングルクォート文字コード 39）として 4 文字まとめて消費する
-  defp scan(<<"0'''", rest::binary>>, :normal, %{prev_ident?: false} = acc) do
-    next_acc = %{
-      acc
-      | line: ["0'''" | acc.line],
-        line_has_content?: true,
-        last_token: :other,
-        last_token_graphic?: false,
-        prev_ident?: false,
-        prev_graphic?: false
-    }
+  defp scan(<<"0'", _::binary>> = bin, :normal, %{prev_ident?: false} = acc) do
+    case PrologLexer.consume_char_code_literal(bin) do
+      {:ok, literal, rest} ->
+        next_acc = %{
+          acc
+          | line: [literal | acc.line],
+            line_has_content?: true,
+            last_token: :other,
+            last_token_graphic?: false,
+            prev_ident?: false,
+            prev_graphic?: false
+        }
 
-    scan(rest, :normal, next_acc)
-  end
+        scan(rest, :normal, next_acc)
 
-  defp scan(<<"0'\\", c::utf8, rest::binary>>, :normal, %{prev_ident?: false} = acc) do
-    next_acc = %{
-      acc
-      | line: [<<"0'\\", c::utf8>> | acc.line],
-        line_has_content?: true,
-        last_token: :other,
-        last_token_graphic?: false,
-        prev_ident?: false,
-        prev_graphic?: false
-    }
-
-    scan(rest, :normal, next_acc)
-  end
-
-  defp scan(<<"0'", c::utf8, rest::binary>>, :normal, %{prev_ident?: false} = acc)
-       when c != ?\n do
-    next_acc = %{
-      acc
-      | line: [<<"0'", c::utf8>> | acc.line],
-        line_has_content?: true,
-        last_token: :other,
-        last_token_graphic?: false,
-        prev_ident?: false,
-        prev_graphic?: false
-    }
-
-    scan(rest, :normal, next_acc)
+      :nomatch ->
+        <<"0", rest::binary>> = bin
+        scan_normal_char(?0, rest, acc)
+    end
   end
 
   defp scan("'" <> rest, :normal, acc) do
@@ -217,19 +211,7 @@ defmodule MosaIde.QueryNormalizer do
   end
 
   defp scan(<<c::utf8, rest::binary>>, :normal, acc) do
-    graphic? = graphic_char?(c)
-
-    next_acc = %{
-      acc
-      | line: [<<c::utf8>> | acc.line],
-        line_has_content?: true,
-        last_token: :other,
-        last_token_graphic?: graphic?,
-        prev_ident?: ident_char?(c),
-        prev_graphic?: graphic?
-    }
-
-    scan(rest, :normal, next_acc)
+    scan_normal_char(c, rest, acc)
   end
 
   defp scan(<<byte, rest::binary>>, :normal, acc) do
@@ -246,20 +228,25 @@ defmodule MosaIde.QueryNormalizer do
     scan(rest, :normal, next_acc)
   end
 
-  # :single_quote（`\\\n` 継続行およびエスケープを保持し、生の改行は拒否する）
-  defp scan("\\\\" <> rest, :single_quote, acc) do
-    scan(rest, :single_quote, %{acc | line: ["\\\\" | acc.line]})
+  # クォート内（:single_quote / :double_quote / :back_quote）の共通エスケープ・改行判定
+  defp scan(<<"\\", _::binary>> = bin, quote_state, acc)
+       when quote_state in [:single_quote, :double_quote, :back_quote] do
+    case PrologLexer.consume_quote_escape(bin) do
+      # ISO/IEC 13211-1 6.4.2.1 の継続行エスケープ（\ + 改行）は空文字へ畳み込み単一行を維持する
+      {:ok, "\\\n", rest} ->
+        scan(rest, quote_state, acc)
+
+      {:ok, esc_seq, rest} ->
+        scan(rest, quote_state, %{acc | line: [esc_seq | acc.line]})
+
+      :nomatch ->
+        <<"\\", rest::binary>> = bin
+        scan(rest, quote_state, %{acc | line: ["\\" | acc.line]})
+    end
   end
 
-  defp scan("\\'" <> rest, :single_quote, acc) do
-    scan(rest, :single_quote, %{acc | line: ["\\'" | acc.line]})
-  end
-
-  defp scan("\\\n" <> rest, :single_quote, acc) do
-    scan(rest, :single_quote, %{acc | line: ["\\\n" | acc.line]})
-  end
-
-  defp scan("\n" <> _rest, :single_quote, _acc) do
+  defp scan("\n" <> _rest, quote_state, _acc)
+       when quote_state in [:single_quote, :double_quote, :back_quote] do
     {:error, :newline_in_quote}
   end
 
@@ -271,62 +258,12 @@ defmodule MosaIde.QueryNormalizer do
     scan(rest, :normal, leave_quote(acc, "'"))
   end
 
-  defp scan(<<c::utf8, rest::binary>>, :single_quote, acc) do
-    scan(rest, :single_quote, %{acc | line: [<<c::utf8>> | acc.line]})
-  end
-
-  defp scan(<<byte, rest::binary>>, :single_quote, acc) do
-    scan(rest, :single_quote, %{acc | line: [<<byte>> | acc.line]})
-  end
-
-  # :double_quote
-  defp scan("\\\\" <> rest, :double_quote, acc) do
-    scan(rest, :double_quote, %{acc | line: ["\\\\" | acc.line]})
-  end
-
-  defp scan("\\\"" <> rest, :double_quote, acc) do
-    scan(rest, :double_quote, %{acc | line: ["\\\"" | acc.line]})
-  end
-
-  defp scan("\\\n" <> rest, :double_quote, acc) do
-    scan(rest, :double_quote, %{acc | line: ["\\\n" | acc.line]})
-  end
-
-  defp scan("\n" <> _rest, :double_quote, _acc) do
-    {:error, :newline_in_quote}
-  end
-
   defp scan("\"\"" <> rest, :double_quote, acc) do
     scan(rest, :double_quote, %{acc | line: ["\"\"" | acc.line]})
   end
 
   defp scan("\"" <> rest, :double_quote, acc) do
     scan(rest, :normal, leave_quote(acc, "\""))
-  end
-
-  defp scan(<<c::utf8, rest::binary>>, :double_quote, acc) do
-    scan(rest, :double_quote, %{acc | line: [<<c::utf8>> | acc.line]})
-  end
-
-  defp scan(<<byte, rest::binary>>, :double_quote, acc) do
-    scan(rest, :double_quote, %{acc | line: [<<byte>> | acc.line]})
-  end
-
-  # :back_quote
-  defp scan("\\\\" <> rest, :back_quote, acc) do
-    scan(rest, :back_quote, %{acc | line: ["\\\\" | acc.line]})
-  end
-
-  defp scan("\\`" <> rest, :back_quote, acc) do
-    scan(rest, :back_quote, %{acc | line: ["\\`" | acc.line]})
-  end
-
-  defp scan("\\\n" <> rest, :back_quote, acc) do
-    scan(rest, :back_quote, %{acc | line: ["\\\n" | acc.line]})
-  end
-
-  defp scan("\n" <> _rest, :back_quote, _acc) do
-    {:error, :newline_in_quote}
   end
 
   defp scan("``" <> rest, :back_quote, acc) do
@@ -337,12 +274,14 @@ defmodule MosaIde.QueryNormalizer do
     scan(rest, :normal, leave_quote(acc, "`"))
   end
 
-  defp scan(<<c::utf8, rest::binary>>, :back_quote, acc) do
-    scan(rest, :back_quote, %{acc | line: [<<c::utf8>> | acc.line]})
+  defp scan(<<c::utf8, rest::binary>>, quote_state, acc)
+       when quote_state in [:single_quote, :double_quote, :back_quote] do
+    scan(rest, quote_state, %{acc | line: [<<c::utf8>> | acc.line]})
   end
 
-  defp scan(<<byte, rest::binary>>, :back_quote, acc) do
-    scan(rest, :back_quote, %{acc | line: [<<byte>> | acc.line]})
+  defp scan(<<byte, rest::binary>>, quote_state, acc)
+       when quote_state in [:single_quote, :double_quote, :back_quote] do
+    scan(rest, quote_state, %{acc | line: [<<byte>> | acc.line]})
   end
 
   # :block_comment（開始時に空白 1 文字を出力済みのため */ まで読み飛ばす）
@@ -369,6 +308,22 @@ defmodule MosaIde.QueryNormalizer do
 
   defp scan(<<_byte, rest::binary>>, :line_comment, acc) do
     scan(rest, :line_comment, acc)
+  end
+
+  defp scan_normal_char(c, rest, acc) do
+    graphic? = PrologLexer.graphic_char?(c)
+
+    next_acc = %{
+      acc
+      | line: [<<c::utf8>> | acc.line],
+        line_has_content?: true,
+        last_token: :other,
+        last_token_graphic?: graphic?,
+        prev_ident?: PrologLexer.ident_char?(c),
+        prev_graphic?: graphic?
+    }
+
+    scan(rest, :normal, next_acc)
   end
 
   defp enter_quote(acc, quote_char) do
@@ -426,10 +381,13 @@ defmodule MosaIde.QueryNormalizer do
   defp build_result(%{last_token: :none}), do: {:error, :empty_query}
 
   defp build_result(%{lines: lines, last_token: last_token, last_token_graphic?: graphic?}) do
+    # REPL の行単位構文エラー時に 2 行目以降が独立クエリとして実行されないよう、
+    # クォート外の改行を Prolog 上で等価な空白 1 文字で連結して単一行へ正規化する
     cleaned =
       lines
       |> Enum.reverse()
-      |> Enum.join("\n")
+      |> Enum.map(&String.trim_leading/1)
+      |> Enum.join(" ")
       |> String.trim()
 
     case {last_token, graphic?} do
@@ -446,29 +404,4 @@ defmodule MosaIde.QueryNormalizer do
   defp follows_full_stop?("%" <> _), do: true
   defp follows_full_stop?("/*" <> _), do: true
   defp follows_full_stop?(_other), do: false
-
-  defp ident_char?(c)
-       when c in ?0..?9 or c in ?A..?Z or c in ?a..?z or c == ?_ do
-    true
-  end
-
-  # 日本語（かな・漢字等）の識別子直後にある 0' を文字コード記法と誤認しないため非 ASCII 識別子も許可する
-  defp ident_char?(c)
-       when c >= 0x80 and c not in [0x00A0, 0x3000, 0xFEFF] and
-              c not in 0x2000..0x200B and c not in 0x2028..0x2029 and
-              c not in 0x3001..0x303F and c not in 0xFF01..0xFF0F and
-              c not in 0xFF1A..0xFF20 and c not in 0xFF3B..0xFF40 and
-              c not in 0xFF5B..0xFF65 do
-    true
-  end
-
-  defp ident_char?(_c), do: false
-
-  # ISO Prolog の graphic char 集合
-  defp graphic_char?(c)
-       when c in [?#, ?$, ?&, ?*, ?+, ?-, ?., ?/, ?:, ?<, ?=, ?>, ??, ?@, ?^, ?~, ?\\] do
-    true
-  end
-
-  defp graphic_char?(_c), do: false
 end

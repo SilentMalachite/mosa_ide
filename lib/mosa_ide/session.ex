@@ -28,18 +28,13 @@ defmodule MosaIde.Session do
 
   use GenServer, restart: :temporary
 
-  require Logger
-
-  alias MosaIde.{MosaBin, ProcessHelper, QueryNormalizer}
+  alias MosaIde.{ProcessHelper, QueryNormalizer}
 
   @default_timeout 5_000
   @default_startup_timeout 3_000
   @default_max_output_bytes 1_048_576
   @default_heap_max_mib 256
-  @max_version_output_bytes 4_096
-  @max_prompt_output_bytes 4_096
   @default_lang "ja_JP.UTF-8"
-  @initial_prompt "?- "
   @consult_filename "main.pl"
 
   @type command_kind :: :query | :consult
@@ -245,8 +240,9 @@ defmodule MosaIde.Session do
          {:ok, heap_max_mib} <-
            ProcessHelper.fetch_pos_integer(opts, :heap_max_mib, @default_heap_max_mib),
          {:ok, owner} <- ProcessHelper.validate_owner(Keyword.get(opts, :owner)),
-         {:ok, mosa_bin} <- resolve_mosa_bin(opts),
-         {:ok, work_dir, own_work_dir?} <- prepare_work_dir(opts) do
+         {:ok, mosa_bin} <- ProcessHelper.resolve_mosa_bin(opts),
+         {:ok, work_dir, own_work_dir?} <-
+           ProcessHelper.prepare_work_dir(opts, "mosa_ide_session") do
       owner_ref = if is_pid(owner), do: Process.monitor(owner), else: nil
 
       state = %__MODULE__{
@@ -272,8 +268,8 @@ defmodule MosaIde.Session do
     # バージョン確認と初期プロンプト待機で単一のデッドラインを共有する
     deadline = System.monotonic_time(:millisecond) + state.startup_timeout
 
-    with :ok <- verify_mosa_version(state.mosa_bin, deadline),
-         {:ok, port, os_pid} <- open_mosa_port(state, deadline) do
+    with :ok <- ProcessHelper.verify_mosa_version(state.mosa_bin, deadline),
+         {:ok, port, os_pid} <- ProcessHelper.open_mosa_port(state, deadline) do
       {:noreply, %{state | port: port, os_pid: os_pid}}
     else
       {:error, reason} ->
@@ -434,54 +430,8 @@ defmodule MosaIde.Session do
 
   # セッション停止時や終了競合時に呼び出し元を巻き込まないための GenServer.call ラッパー
   defp safe_call(server, request, fallback) do
-    try do
-      GenServer.call(server, request, :infinity)
-    catch
-      :exit, reason ->
-        maybe_log_unexpected_exit(request, reason)
-        fallback
-    end
+    ProcessHelper.safe_call(server, request, fallback, "MosaIde.Session")
   end
-
-  defp maybe_log_unexpected_exit(request, {inner_reason, {GenServer, :call, _args}}) do
-    if not expected_stop_reason?(inner_reason) do
-      Logger.warning(
-        "MosaIde.Session call #{inspect(request_tag(request))} exited unexpectedly: #{inspect(inner_reason)}"
-      )
-    end
-  end
-
-  defp maybe_log_unexpected_exit(request, reason) do
-    if not expected_stop_reason?(reason) do
-      Logger.warning(
-        "MosaIde.Session call #{inspect(request_tag(request))} exited unexpectedly: #{inspect(reason)}"
-      )
-    end
-  end
-
-  defp request_tag(request) when is_tuple(request) and tuple_size(request) > 0,
-    do: elem(request, 0)
-
-  defp request_tag(request), do: request
-
-  defp expected_stop_reason?(reason)
-       when reason in [
-              :noproc,
-              :normal,
-              :shutdown,
-              :startup_timeout,
-              :version_check_timeout,
-              :startup_output_overflow
-            ],
-       do: true
-
-  defp expected_stop_reason?({:shutdown, _}), do: true
-
-  defp expected_stop_reason?({tag, _})
-       when tag in [:unsupported_version, :startup_exited, :spawn_failed, :restart_failed],
-       do: true
-
-  defp expected_stop_reason?(_other), do: false
 
   # 未完了のまま出力上限を超過した暴走時は強制停止してエラー返信し、新プロセスで復旧する
   defp handle_output_overflow(current, state) do
@@ -528,7 +478,7 @@ defmodule MosaIde.Session do
     # 複数解で選択点待ちになっても `\n` で打ち切ってからセンチネルを実行させる
     payload = "#{command}\n\n#{marker_cmd}\n"
 
-    case send_port_command(state.port, payload) do
+    case ProcessHelper.send_port_command(state.port, payload) do
       :ok ->
         timer_ref = Process.send_after(self(), {:query_timeout, next_seq}, effective_timeout)
 
@@ -553,207 +503,15 @@ defmodule MosaIde.Session do
   end
 
   defp format_command_reply(:query, body), do: {:ok, body}
-
-  defp format_command_reply(:consult, body) do
-    cond do
-      body == "true." ->
-        {:ok, ""}
-
-      String.ends_with?(body, "\ntrue.") ->
-        prefix_len = byte_size(body) - byte_size("\ntrue.")
-        output = body |> binary_part(0, prefix_len) |> String.trim_trailing("\n")
-        {:ok, output}
-
-      String.ends_with?(body, "true.") ->
-        prefix_len = byte_size(body) - byte_size("true.")
-        {:ok, binary_part(body, 0, prefix_len)}
-
-      body == "false." ->
-        {:error, {:consult_failed, "コードの読み込みに失敗しました。"}}
-
-      String.ends_with?(body, "\nfalse.") ->
-        prefix_len = byte_size(body) - byte_size("\nfalse.")
-        {:error, {:consult_failed, non_empty_consult_error(binary_part(body, 0, prefix_len))}}
-
-      true ->
-        {:error, {:consult_failed, non_empty_consult_error(body)}}
-    end
-  end
-
-  defp non_empty_consult_error(text) do
-    case String.trim(text) do
-      "" -> "コードの読み込みに失敗しました。"
-      message -> message
-    end
-  end
-
-  defp send_port_command(port, payload) when is_port(port) do
-    if Port.info(port) != nil do
-      try do
-        Port.command(port, payload)
-        :ok
-      rescue
-        ArgumentError -> {:error, :not_running}
-      end
-    else
-      {:error, :not_running}
-    end
-  end
-
-  defp send_port_command(_port, _payload), do: {:error, :not_running}
+  defp format_command_reply(:consult, body), do: ProcessHelper.format_consult_reply(body)
 
   defp validate_query_timeout(nil), do: {:ok, nil}
   defp validate_query_timeout(t) when is_integer(t) and t > 0, do: {:ok, t}
   defp validate_query_timeout(_invalid), do: {:error, :invalid_timeout}
 
-  defp resolve_mosa_bin(opts) do
-    case Keyword.get(opts, :mosa_bin) do
-      nil -> MosaBin.resolve()
-      path when is_binary(path) -> MosaBin.resolve_path(path)
-      _other -> {:error, :invalid_mosa_bin}
-    end
-  end
-
-  # セッション専用の作業ディレクトリを準備する（明示指定時は既存ディレクトリを検証するのみ）
-  defp prepare_work_dir(opts) do
-    case Keyword.get(opts, :work_dir) do
-      nil ->
-        case ProcessHelper.create_temp_dir("mosa_ide_session") do
-          {:ok, dir} -> {:ok, dir, true}
-          {:error, _reason} = error -> error
-        end
-
-      dir when is_binary(dir) and dir != "" ->
-        expanded = Path.expand(dir)
-
-        if File.dir?(expanded) do
-          {:ok, expanded, false}
-        else
-          {:error, {:invalid_work_dir, expanded}}
-        end
-
-      _other ->
-        {:error, :invalid_options}
-    end
-  end
-
-  # 起動前に mosa --version を時間制限付きで実行し、想定外バージョンやハングを早期検出する
-  defp verify_mosa_version(mosa_bin, deadline) do
-    with {:ok, port} <-
-           ProcessHelper.safe_open_port(mosa_bin, [
-             :binary,
-             :exit_status,
-             :stderr_to_stdout,
-             args: ["--version"]
-           ]) do
-      os_pid = ProcessHelper.fetch_os_pid(port)
-      wait_version_output(port, os_pid, "", deadline)
-    end
-  end
-
-  defp wait_version_output(port, os_pid, buffer, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-    receive do
-      {^port, {:data, chunk}} ->
-        new_buffer = buffer <> chunk
-
-        if byte_size(new_buffer) > @max_version_output_bytes do
-          ProcessHelper.force_stop_port(port, os_pid)
-          {:error, {:unsupported_version, :output_too_large}}
-        else
-          wait_version_output(port, os_pid, new_buffer, deadline)
-        end
-
-      {^port, {:exit_status, 0}} ->
-        ProcessHelper.safe_close_port(port)
-        trimmed = String.trim(buffer)
-
-        if ProcessHelper.supported_version?(trimmed) do
-          :ok
-        else
-          {:error, {:unsupported_version, trimmed}}
-        end
-
-      {^port, {:exit_status, status}} ->
-        ProcessHelper.safe_close_port(port)
-        {:error, {:unsupported_version, {status, String.trim(buffer)}}}
-    after
-      remaining ->
-        ProcessHelper.force_stop_port(port, os_pid)
-        {:error, :version_check_timeout}
-    end
-  end
-
   defp open_mosa_port(%__MODULE__{startup_timeout: startup_timeout} = state) do
     deadline = System.monotonic_time(:millisecond) + startup_timeout
-    open_mosa_port(state, deadline)
-  end
-
-  # MOSA_TRANSCRIPT=1・--heap-max・作業ディレクトリ指定で mosa を起動し初期プロンプトまで待機する
-  defp open_mosa_port(
-         %__MODULE__{
-           mosa_bin: mosa_bin,
-           lang: lang,
-           heap_max_mib: heap_max_mib,
-           work_dir: work_dir
-         },
-         deadline
-       ) do
-    port_opts = [
-      :binary,
-      :exit_status,
-      :stderr_to_stdout,
-      cd: String.to_charlist(work_dir),
-      args: ["--heap-max", Integer.to_string(heap_max_mib)],
-      env: [
-        {~c"MOSA_TRANSCRIPT", ~c"1"},
-        {~c"LANG", String.to_charlist(lang)}
-      ]
-    ]
-
-    with {:ok, port} <- ProcessHelper.safe_open_port(mosa_bin, port_opts) do
-      os_pid = ProcessHelper.fetch_os_pid(port)
-
-      case wait_initial_prompt(port, "", deadline) do
-        :ok ->
-          {:ok, port, os_pid}
-
-        {:error, reason} = error when reason in [:startup_timeout, :startup_output_overflow] ->
-          ProcessHelper.force_stop_port(port, os_pid)
-          error
-
-        {:error, _reason} = error ->
-          ProcessHelper.safe_close_port(port)
-          error
-      end
-    end
-  end
-
-  defp wait_initial_prompt(port, buffer, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-    receive do
-      {^port, {:data, chunk}} ->
-        new_buffer = buffer <> chunk
-
-        cond do
-          binary_ends_with?(new_buffer, @initial_prompt) ->
-            :ok
-
-          byte_size(new_buffer) > @max_prompt_output_bytes ->
-            {:error, :startup_output_overflow}
-
-          true ->
-            wait_initial_prompt(port, new_buffer, deadline)
-        end
-
-      {^port, {:exit_status, status}} ->
-        {:error, {:startup_exited, status}}
-    after
-      remaining ->
-        {:error, :startup_timeout}
-    end
+    ProcessHelper.open_mosa_port(state, deadline)
   end
 
   # センチネル出力とそれに続く "true.\n?- " までの完全なサフィックスを照合する
@@ -767,14 +525,17 @@ defmodule MosaIde.Session do
       {"?- " <> marker_tail, :choice}
     ]
 
-    case Enum.find(candidates, fn {suffix, _kind} -> binary_ends_with?(buffer, suffix) end) do
+    case Enum.find(candidates, fn {suffix, _kind} ->
+           ProcessHelper.binary_ends_with?(buffer, suffix)
+         end) do
       {suffix, kind} ->
         raw_len = byte_size(buffer) - byte_size(suffix)
         raw_body = binary_part(buffer, 0, raw_len)
 
         body =
           raw_body
-          |> String.replace_prefix("#{current.query}\n", "")
+          |> strip_query_echo(current.query)
+          |> ProcessHelper.sanitize_utf8()
           |> maybe_normalize_choice_period(kind)
 
         {:complete, body}
@@ -784,12 +545,17 @@ defmodule MosaIde.Session do
     end
   end
 
+  defp strip_query_echo(raw_body, query) do
+    echo = query <> "\n"
+
+    if ProcessHelper.binary_starts_with?(raw_body, echo) do
+      echo_len = byte_size(echo)
+      binary_part(raw_body, echo_len, byte_size(raw_body) - echo_len)
+    else
+      raw_body
+    end
+  end
+
   defp maybe_normalize_choice_period(body, :choice), do: String.replace_suffix(body, "\n.", ".")
   defp maybe_normalize_choice_period(body, :normal), do: body
-
-  defp binary_ends_with?(binary, suffix) do
-    bin_size = byte_size(binary)
-    suf_size = byte_size(suffix)
-    bin_size >= suf_size and binary_part(binary, bin_size - suf_size, suf_size) == suffix
-  end
 end

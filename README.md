@@ -12,6 +12,7 @@ A **local-only Web IDE** built with Phoenix and LiveView for [Mosa Prolog](https
 - **Persistent `mosa` Sessions**: Manages an isolated `mosa` REPL process and temporary workspace per browser tab via Elixir `Port` and `GenServer` (`MosaIde.Session`).
 - **Asynchronous Execution & Real-Time Output**: Loads (`consult`) editor code and executes Prolog queries asynchronously with full UTF-8 support (including Japanese atoms and predicates).
 - **Integrated Test Runner (`mosatest`)**: Runs `test/3` suites in an isolated temporary directory via `MosaIde.TestRunner` with `stdout`/`stderr` separation, timeout / cancellation / tab-disconnect `SIGKILL` cleanup, and a **Test Results** tab displaying pass/fail summaries, failure details, and standard output / standard error.
+- **Interactive Debugger Visualization**: Runs step-by-step tracing on an on-demand `mosa` process via `MosaIde.DebugSession` and `MosaIde.TraceParser`. The **Debugger** tab visualizes depth-indented `Call` / `Exit` / `Redo` / `Fail` / `Exception` trace entries (both Japanese and English locales), goal stacks (`g`), step controls (`c`/`s`/`l`/`r`/`f`/`g`/`w`/`n`/`a`), and choice-point controls (`;`/Enter).
 - **Safe Interrupt & Recovery**: Provides a **Stop / Reset** button that immediately terminates infinite loops (`SIGKILL`) and restarts a clean `mosa` process, with automatic cleanup of OS processes and temporary directories when tabs close.
 
 ## Requirements
@@ -60,7 +61,7 @@ Open http://localhost:4000/editor (or http://localhost:4000) in your browser.
 This application is designed **exclusively for personal, local development use**:
 
 - **Local File Access**: Both `mosa` and `mosatest` run with the OS privileges of the user who starts the server and support Prolog file I/O predicates (such as `open/3`).
-- **No Authentication or Session Limit**: There is no user authentication or global concurrency cap. Each open editor tab spawns one `mosa` process (default heap limit: 256 MiB). Note that `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, so `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with a `ulimit -f` file-size cap that also bounds files written via `open/3` during tests), and `SIGKILL` termination.
+- **No Authentication or Session Limit**: There is no user authentication or global concurrency cap. Each open editor tab spawns one `mosa` process for normal execution and, when the debugger is used, spawns one additional `mosa` process on demand (up to 2 `mosa` processes per tab, each with a default 256 MiB heap limit). Note that `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, so `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with a `ulimit -f` file-size cap that also bounds files written via `open/3` during tests), and `SIGKILL` termination.
 - **Loopback-Only Binding & Origin Check**: Both `dev` (`config/dev.exs`) and `prod` (`config/runtime.exs`) bind strictly to the loopback interface (`127.0.0.1`) and restrict WebSocket origins to `localhost` / `127.0.0.1`. Do not expose this server directly to untrusted networks.
 
 For details and vulnerability reporting instructions, see [SECURITY.md](SECURITY.md).
@@ -89,12 +90,15 @@ mix format --check-formatted
 ## Architecture
 
 ```text
-[Browser] Monaco Editor + Query / Test Forms (LiveView + Colocated JS Hooks)
-    ↕ WebSocket (execute / test / reset events only; editing stays client-side)
-[Phoenix LiveView] MosaIdeWeb.EditorLive (UI state, async query & test panels)
+[Browser] Monaco Editor + Query / Debug / Test Forms (LiveView + Colocated JS Hooks)
+    ↕ WebSocket (execute / debug / test / reset events only; editing stays client-side)
+[Phoenix LiveView] MosaIdeWeb.EditorLive (UI state, Output / Test Results / Debugger tabs)
     ├──▶ [MosaIde.Session (GenServer)] consult / query, sentinel framing, SIGKILL recovery
     │        ↕ Elixir Port + MosaIde.QueryNormalizer / MosaIde.ProcessHelper
     │    [Local Binary] mosa (0.5.x persistent REPL)
+    ├──▶ [MosaIde.DebugSession (GenServer)] on-demand startup, step controls, choice-point & resync
+    │        ↕ Elixir Port + MosaIde.TraceParser / MosaIde.QueryNormalizer / MosaIde.ProcessHelper
+    │    [Local Binary] mosa (0.5.x interactive debugger)
     └──▶ [MosaIde.TestRunner] isolated temp work_dir, stdout/stderr split, timeout & SIGKILL
              ↕ Elixir Port (via POSIX sh) + MosaIde.ProcessHelper
          [Local Binary] mosatest (0.5.x test runner)

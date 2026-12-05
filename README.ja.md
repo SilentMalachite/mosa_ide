@@ -12,6 +12,7 @@
 - **常駐 `mosa` セッション管理**: Elixir の `Port` と `GenServer`（`MosaIde.Session`）により、ブラウザタブごとに独立した `mosa` プロセスと専用一時ディレクトリを安全に管理します。
 - **非同期実行とリアルタイム出力**: エディタ上のコード読み込み（`consult`）とクエリ実行を非同期で行い、日本語アトムや述語（UTF-8）を含む結果を出力パネルへリアルタイムに表示します。
 - **テストランナー連携（`mosatest`）**: `MosaIde.TestRunner` により隔離された一時ディレクトリ上で `test/3` スイートを非同期実行します。`stdout`/`stderr` の完全分離とタイムアウト・中断・タブ切断時の `SIGKILL` 保護を備え、「テスト結果」タブにサマリー・失敗一覧・標準出力・標準エラー出力を表示します。
+- **対話デバッガの可視化**: `MosaIde.DebugSession` と `MosaIde.TraceParser` により、オンデマンド起動の独立した `mosa` プロセス上でトレース実行を行います。「デバッガ」タブに `Call` / `Exit` / `Redo` / `Fail` / `Exception`（日英両ロケール対応）のトレース履歴と深さインデント・ゴールスタック（`g`）を表示し、ステップ操作（`c`/`s`/`l`/`r`/`f`/`g`/`w`/`n`/`a`）および複数解の選択点操作（`;`/Enter）を UI から行えます。
 - **安全な中断・リセットと自動片付け**: 無限ループや異常終了時も「停止 / リセット」ボタンで `mosa` プロセスを即座に強制停止（`SIGKILL`）・再起動でき、タブ終了時には OS プロセスと一時ディレクトリを自動でクリーンアップします。
 
 ## 動作要件
@@ -60,7 +61,7 @@ MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix phx.server
 本アプリケーションは **個人のローカル環境での利用を前提としたローカル専用ツール** です。
 
 - **ファイルアクセス権限**: `mosa` および `mosatest` は起動ユーザー権限でホスト上のファイル入出力述語（`open/3` 等）を実行できます。
-- **認証・同時実行数制限なし**: ユーザー認証機能および同時セッション数の上限は設けていません（ブラウザタブ 1 つごとに `mosa` プロセスが 1 つ起動し、既定ヒープ上限は 256 MiB です）。なお、`mosatest` は `--heap-max` および `MOSA_HEAP_MAX` の対象外であるため、`MosaIde.TestRunner` が実行タイムアウト・出力バイト上限（テスト実行中の `open/3` ファイル書き込み上限にも連動する `ulimit -f` を併用）・`SIGKILL` 強制停止によって保護します。
+- **認証・同時実行数制限なし**: ユーザー認証機能および同時セッション数の上限は設けていません（ブラウザタブ 1 つごとに通常実行用の `mosa` プロセスが 1 つ起動し、デバッガ利用時にはデバッグ用の `mosa` プロセスがオンデマンドで 1 つ追加起動します。タブあたり最大 2 プロセスで、既定ヒープ上限は各 256 MiB です）。なお、`mosatest` は `--heap-max` および `MOSA_HEAP_MAX` の対象外であるため、`MosaIde.TestRunner` が実行タイムアウト・出力バイト上限（テスト実行中の `open/3` ファイル書き込み上限にも連動する `ulimit -f` を併用）・`SIGKILL` 強制停止によって保護します。
 - **ループバック限定バインドとオリジン検証**: `dev` 環境（`config/dev.exs`）・`prod` 環境（`config/runtime.exs`）ともに既定でローカルループバック（`127.0.0.1`）のみにバインドし、WebSocket の接続元オリジンも `localhost` / `127.0.0.1` に限定しています。インターネットや不特定多数がアクセスできるネットワークへは直接公開しないでください。
 
 詳細は [SECURITY.md](SECURITY.md) を参照してください。
@@ -89,12 +90,15 @@ mix format --check-formatted
 ## システム構成
 
 ```text
-[ブラウザ] Monaco Editor + クエリ／テストフォーム (LiveView + Colocated JS Hooks)
-    ↕ WebSocket (クエリ・テスト実行／リセットのみ送信 / 編集はクライアント完結)
-[Phoenix LiveView] MosaIdeWeb.EditorLive (UI 状態管理・非同期クエリ／テスト結果表示)
+[ブラウザ] Monaco Editor + クエリ／デバッグ／テストフォーム (LiveView + Colocated JS Hooks)
+    ↕ WebSocket (クエリ・デバッグ・テスト実行／リセットのみ送信 / 編集はクライアント完結)
+[Phoenix LiveView] MosaIdeWeb.EditorLive (UI 状態管理・出力／テスト結果／デバッガタブ)
     ├──▶ [MosaIde.Session (GenServer)] consult / query・出力境界判定・強制停止・自動再起動
     │        ↕ Elixir Port + MosaIde.QueryNormalizer / MosaIde.ProcessHelper
     │    [ローカルバイナリ] mosa (0.5.x 常駐 REPL)
+    ├──▶ [MosaIde.DebugSession (GenServer)] オンデマンド起動・ステップ実行・選択点待機・再同期
+    │        ↕ Elixir Port + MosaIde.TraceParser / MosaIde.QueryNormalizer / MosaIde.ProcessHelper
+    │    [ローカルバイナリ] mosa (0.5.x 対話デバッガ)
     └──▶ [MosaIde.TestRunner] 隔離一時ディレクトリ・stdout/stderr 分離・タイムアウト／SIGKILL 制御
              ↕ Elixir Port (POSIX sh 経由) + MosaIde.ProcessHelper
          [ローカルバイナリ] mosatest (0.5.x テストランナー)
