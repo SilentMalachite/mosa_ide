@@ -2506,6 +2506,73 @@ defmodule MosaIdeWeb.EditorLiveTest do
     end
   end
 
+  describe "入力補完（mosa-prolog 辞書連携）" do
+    test "補完用 data-* 属性と Monaco 補完オプションが設定され、辞書 URL から有効な JSON を取得できること",
+         %{conn: conn} do
+      {:ok, view, html} = live(conn, ~p"/editor")
+
+      assert has_element?(
+               view,
+               "#prolog-editor-container[phx-hook=\"MosaIdeWeb.EditorLive.PrologEditorPersistence\"][data-storage-key=\"mosa_ide:editor:main.pl\"][data-completions-url=\"/editor/completions\"][data-editor-language=\"mosa-prolog\"]"
+             )
+
+      doc = LazyHTML.from_fragment(html)
+      container = LazyHTML.query(doc, "#prolog-editor-container")
+      editor = LazyHTML.query(doc, "[data-testid=\"prolog-code-editor\"]")
+      query_input = LazyHTML.query(doc, "input#prolog-query")
+
+      assert [completions_url] = LazyHTML.attribute(container, "data-completions-url")
+      assert completions_url == ~p"/editor/completions"
+      assert LazyHTML.attribute(container, "data-editor-language") == ["mosa-prolog"]
+
+      assert LazyHTML.attribute(editor, "data-change-event") == [""]
+      [opts_json] = LazyHTML.attribute(editor, "data-opts")
+      opts = Jason.decode!(opts_json)
+
+      assert opts["language"] == "plaintext"
+
+      assert opts["quickSuggestions"] == %{
+               "other" => true,
+               "comments" => false,
+               "strings" => false
+             }
+
+      assert opts["suggestOnTriggerCharacters"] == true
+      assert opts["wordBasedSuggestions"] == "off"
+      assert opts["tabCompletion"] == "on"
+      assert opts["snippetSuggestions"] == "inline"
+
+      # 既存クエリ入力欄の補完無効化属性に干渉していないこと
+      assert LazyHTML.attribute(query_input, "autocomplete") == ["off"]
+      assert LazyHTML.attribute(query_input, "autocorrect") == ["off"]
+      assert LazyHTML.attribute(query_input, "autocapitalize") == ["none"]
+      assert LazyHTML.attribute(query_input, "spellcheck") == ["false"]
+
+      # DOM 上の data-completions-url から実行環境に依存せず辞書 JSON を正常取得できること
+      cache_id = make_ref()
+      on_exit(fn -> MosaIde.CompletionLoader.clear_cache(cache_id) end)
+
+      json_conn =
+        build_conn()
+        |> Plug.Conn.put_private(:completion_loader_opts,
+          mosa_bin: :none,
+          mosa_lib: :none,
+          cache_id: cache_id
+        )
+        |> get(completions_url)
+
+      assert json_conn.status == 200
+      assert get_resp_header(json_conn, "content-type") == ["application/json; charset=utf-8"]
+      assert get_resp_header(json_conn, "x-content-type-options") == ["nosniff"]
+
+      payload = Jason.decode!(json_conn.resp_body)
+      assert is_binary(payload["version"])
+      assert payload["source"] == "static"
+      assert is_list(payload["items"])
+      assert length(payload["items"]) == length(MosaIde.CompletionCatalog.static_entries())
+    end
+  end
+
   defp extract_editor_ids(html) do
     doc = LazyHTML.from_fragment(html)
 

@@ -35,3 +35,6 @@ mosa_ide-*.tar
 npm-debug.log
 /assets/node_modules/
 
+# Ignore macOS Finder metadata files.
+.DS_Store
+

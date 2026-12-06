@@ -25,7 +25,10 @@ import {LiveSocket} from "phoenix_live_view"
 import {hooks as colocatedHooks} from "phoenix-colocated/mosa_ide"
 // Monaco Editor 用の LiveView Hook を読み込む
 import {CodeEditorHook} from "../../deps/live_monaco_editor/priv/static/live_monaco_editor.esm"
+import {initPrologCompletion} from "./prolog_completion"
 import topbar from "../vendor/topbar"
+
+initPrologCompletion()
 
 const csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute("content")
 const liveSocket = new LiveSocket("/live", Socket, {

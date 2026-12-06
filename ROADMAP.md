@@ -92,4 +92,10 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
   - Step 5-3c: `lib/mosa_ide_web/controllers/build_artifact_controller.ex` / `lib/mosa_ide_web/router.ex` / `test/mosa_ide_web/controllers/build_artifact_controller_test.exs`（`GET /builds/:token/download` の安全なバイナリ配信と `:requires_mosac` タグ設定）
   - Step 5-3d: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（ビルドタブ・オプションフォーム・ダウンロードカード・診断一覧 UI 統合と結合テスト）
   - レビュー対応: `ProcessHelper` への共通基盤・SHA-256 集約と一括 `kill -9` 化、`Builder` の `.pl` 拡張子禁止・かな範囲厳密化・`:on_artifact_cancel` 保護、`BuildArtifactStore` の `:ttl_ms` 上限検証、`BuildArtifactController` の `{:plug_conn, :sent}` 判定、`EditorLive` の中断競合ロールバック・`reset_session` 時の完了済み成果物保持・フォーム／ARIA 属性統一・結合テスト拡充、ドキュメント類整合
-- [ ] **入力補完**: `mosa-prolog` の組み込み述語および標準ライブラリ定義をエディタの補完辞書に登録する
+- [x] **入力補完**: `mosa-prolog` の組み込み述語および標準ライブラリ定義をエディタの補完辞書に登録する
+  - Step 5-4a: `lib/mosa_ide/completion_catalog.ex` / `test/mosa_ide/completion_catalog_test.exs`（ISO 組み込み述語・制御構文・ディレクティブ・算術関数・主要標準ライブラリの静的カタログ・スニペット生成・マージ・JSON シリアライズ）
+  - Step 5-4b: `lib/mosa_ide/completion_loader.ex` / `test/mosa_ide/completion_loader_test.exs`（`MOSA_LIB`／`mosa` 隣接 `lib/` からの `:- module/2` 安全抽出・日本語述語対応・境界保護・フィンガープリント付き `:persistent_term` キャッシュ・未配置フォールバック）
+  - Step 5-4c: `lib/mosa_ide_web/controllers/completion_controller.ex` / `lib/mosa_ide_web/router.ex` / `test/mosa_ide_web/controllers/completion_controller_test.exs`（`GET /editor/completions` JSON エンドポイント・`ETag`/`304 Not Modified`・セキュリティヘッダ・異常時静的フォールバック）
+  - Step 5-4d: `assets/js/prolog_completion.js` / `assets/js/app.js`（Monaco `"mosa-prolog"` 言語登録・文脈認識補完・日本語置換範囲・二重括弧回避・バッファ内ユーザー定義述語抽出・1回取得キャッシュ・多重登録防止）
+  - Step 5-4e: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs` / `ROADMAP.md`（補完用 `data-*` 属性と `editor_opts/0` 統合・結合テスト追加・ロードマップ完了更新）
+  - レビュー対応: `MosaBin.resolve_real_path/1` 共通化と `CompletionCatalog` の `mosa 0.5.x` 完全準拠化・`:hybrid` オーバーレイマージ導入、`CompletionLoader` の実体側 `../lib` 優先・文単位逐次トークナイズ・ISO エスケープ／DCG `//N`／括弧付き区切り記号対応・`max_files` 上限付きフィンガープリント・`encoded_response/1` 事前キャッシュと差分書込、`CompletionController` の定数時間応答、`prolog_completion.js` の変数先頭抑止・`triggerCharacters` 修正・シングルクォート／`=..`／`mod:\+`・`WeakMap` モデル解析キャッシュ・非同期自動回復・日本語識別子境界／Monarch 日本語変数／コードスパン安全化、`test/js/prolog_completion_test.mjs` 新設、`README` / `SECURITY.md` / `.gitignore` 整合

@@ -45,6 +45,7 @@ Thank you for your interest in contributing to `MosaIde`!
    ```sh
    mix format --check-formatted
    mix compile --warnings-as-errors
+   node --test test/js/prolog_completion_test.mjs
    MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
    MOSA_BIN_PATH=/nonexistent mix test
    MOSATEST_BIN_PATH=/nonexistent mix test
@@ -100,6 +101,7 @@ By contributing to `MosaIde`, you agree that your contributions will be licensed
    ```sh
    mix format --check-formatted
    mix compile --warnings-as-errors
+   node --test test/js/prolog_completion_test.mjs
    MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
    MOSA_BIN_PATH=/nonexistent mix test
    MOSATEST_BIN_PATH=/nonexistent mix test

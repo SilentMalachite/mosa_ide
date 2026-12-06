@@ -9,6 +9,7 @@
 ## 主な機能
 
 - **遅延のないコードエディタ**: Monaco Editor（`live_monaco_editor`）を採用し、文字入力はクライアント側で完結します。`sessionStorage` への自動退避と、実行操作時のみのコード送信により毎文字の WebSocket 通信を抑止しています。
+- **文脈認識 Prolog 入力補完**: `mosa 0.5.x` 仕様準拠の静的カタログとローカル標準ライブラリ（`.pl`）からの動的 `:- module/2` 抽出を組み合わせた 2 層ハイブリッド辞書（`MosaIde.CompletionCatalog`・`MosaIde.CompletionLoader`・`MosaIdeWeb.CompletionController`）を提供します。ディレクティブ・`library(...)`・`module:predicate`・一般ゴールの各文脈判定、日本語述語・変数および編集中バッファのユーザー定義述語補完に対応し、コメント・クォート・変数入力中（`[A-Z_]` 始まり）では自動的に補完を抑止します。
 - **常駐 `mosa` セッション管理**: Elixir の `Port` と `GenServer`（`MosaIde.Session`）により、ブラウザタブごとに独立した `mosa` プロセスと専用一時ディレクトリを安全に管理します。
 - **非同期実行とリアルタイム出力**: エディタ上のコード読み込み（`consult`）とクエリ実行を非同期で行い、日本語アトムや述語（UTF-8）を含む結果を出力パネルへリアルタイムに表示します。
 - **テストランナー連携（`mosatest`）**: `MosaIde.TestRunner` により隔離された一時ディレクトリ上で `test/3` スイートを非同期実行します。`stdout`/`stderr` の完全分離とタイムアウト・中断・タブ切断時の `SIGKILL` 保護を備え、「テスト結果」タブにサマリー・失敗一覧・標準出力・標準エラー出力を表示します。
@@ -40,6 +41,16 @@
 
 ```sh
 export MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin"
+```
+
+入力補完向けの標準ライブラリ（`.pl`）探索は、`MosaIde.CompletionLoader` が以下の優先順で解決します（いずれも見つからない場合は組み込みの `mosa 0.5.x` 静的カタログへ自動フォールバックします）。
+
+1. 環境変数 `MOSA_LIB`（任意の標準ライブラリディレクトリ指定）
+2. `mosa` 実行ファイルと同階層の `lib/`（`.pl` を含むディレクトリ。シンボリックリンク経由時はリンク先実体側を優先）
+3. `mosa` 実行ファイルの親階層 `../lib`（`.pl` を含むディレクトリ）
+
+```sh
+export MOSA_LIB="$HOME/mosa-0.5.2-macos-arm64/lib"
 ```
 
 ## セットアップと起動手順
@@ -82,20 +93,24 @@ MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
 mix test
 ```
 
-警告ゼロでのコンパイル確認およびコード整形チェックは以下のコマンドで行えます。
+警告ゼロでのコンパイル確認、コード整形チェック、およびクライアント補完の JS 単体テストは以下のコマンドで行えます。
 
 ```sh
 mix compile --warnings-as-errors
 mix format --check-formatted
+node --test test/js/prolog_completion_test.mjs
 ```
 
 ## システム構成
 
 ```text
-[ブラウザ] Monaco Editor + クエリ／デバッグ／テスト／ビルドフォーム (LiveView + Colocated JS Hooks)
+[ブラウザ] Monaco Editor (mosa-prolog 入力補完) + クエリ／デバッグ／テスト／ビルドフォーム (LiveView + Colocated JS Hooks)
     ↕ WebSocket (クエリ・デバッグ・テスト・ビルド実行／リセットのみ送信 / 編集はクライアント完結)
+    ↕ HTTP GET /editor/completions (application/json + ETag/304 + nosniff + CORP: same-origin)
     ↕ HTTP GET /builds/:token/download (application/octet-stream + attachment + nosniff)
-[Phoenix LiveView / Controller] MosaIdeWeb.EditorLive & BuildArtifactController
+[Phoenix LiveView / Controller] MosaIdeWeb.EditorLive, CompletionController & BuildArtifactController
+    ├──▶ [MosaIde.CompletionLoader] :persistent_term JSON/ETag キャッシュ・シンボリックリンク安全な stdlib 走査
+    │        └──▶ [MosaIde.CompletionCatalog] mosa 0.5.x 静的カタログ + ハイブリッド stdlib オーバーレイ
     ├──▶ [MosaIde.Session (GenServer)] consult / query・出力境界判定・強制停止・自動再起動
     │        ↕ Elixir Port + MosaIde.QueryNormalizer / MosaIde.ProcessHelper
     │    [ローカルバイナリ] mosa (0.5.x 常駐 REPL)

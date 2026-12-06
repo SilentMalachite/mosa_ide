@@ -18,6 +18,10 @@ defmodule MosaIdeWeb.Router do
     plug :put_secure_browser_headers
   end
 
+  pipeline :editor_json do
+    plug :put_secure_browser_headers
+  end
+
   scope "/", MosaIdeWeb do
     pipe_through :browser
 
@@ -29,6 +33,12 @@ defmodule MosaIdeWeb.Router do
     pipe_through :download
 
     get "/builds/:token/download", BuildArtifactController, :download
+  end
+
+  scope "/", MosaIdeWeb do
+    pipe_through :editor_json
+
+    get "/editor/completions", CompletionController, :index
   end
 
   # Other scopes may use custom stacks.

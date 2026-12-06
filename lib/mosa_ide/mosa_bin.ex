@@ -349,12 +349,29 @@ defmodule MosaIde.MosaBin do
     Path.absname(path)
   end
 
-  # POSIX realpath 相当としてルートから中間ディレクトリを含めて段階的にシンボリックリンクを解決する
-  defp resolve_real_path(path) do
-    case Path.split(to_uncollapsed_absname(path)) do
-      [root | segments] -> resolve_path_segments(root, segments, 0)
-      [] -> :error
+  @doc """
+  POSIX の `realpath` 相当として、ルートから中間ディレクトリを含めて段階的に
+  シンボリックリンクを解決した絶対パスを返します。
+
+  空文字・空白のみ・不正な UTF-8・ヌルバイトを含むパス、存在しないパス、
+  または循環シンボリックリンク（深度上限超過）の場合は `:error` を返します。
+  """
+  @spec resolve_real_path(term()) :: {:ok, String.t()} | :error
+  def resolve_real_path(path) when is_binary(path) do
+    if valid_real_path_input?(path) do
+      case Path.split(to_uncollapsed_absname(path)) do
+        [root | segments] -> resolve_path_segments(root, segments, 0)
+        [] -> :error
+      end
+    else
+      :error
     end
+  end
+
+  def resolve_real_path(_other), do: :error
+
+  defp valid_real_path_input?(path) do
+    String.valid?(path) and not String.contains?(path, <<0>>) and String.trim(path) != ""
   end
 
   defp resolve_path_segments(_current, _segments, depth) when depth > @max_symlink_depth do

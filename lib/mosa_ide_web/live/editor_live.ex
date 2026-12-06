@@ -199,6 +199,8 @@ defmodule MosaIdeWeb.EditorLive do
               id="prolog-editor-container"
               phx-hook=".PrologEditorPersistence"
               data-storage-key={editor_storage_key()}
+              data-completions-url={~p"/editor/completions"}
+              data-editor-language="mosa-prolog"
               class="flex-1 min-h-0 overflow-y-auto bg-[#282c34]"
             >
               <LiveMonacoEditor.code_editor
@@ -2396,7 +2398,16 @@ defmodule MosaIdeWeb.EditorLive do
       "language" => "plaintext",
       "automaticLayout" => true,
       "wordWrap" => "on",
-      "minimap" => %{"enabled" => false}
+      "minimap" => %{"enabled" => false},
+      "quickSuggestions" => %{
+        "other" => true,
+        "comments" => false,
+        "strings" => false
+      },
+      "suggestOnTriggerCharacters" => true,
+      "wordBasedSuggestions" => "off",
+      "tabCompletion" => "on",
+      "snippetSuggestions" => "inline"
     })
   end
 

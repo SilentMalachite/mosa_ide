@@ -9,6 +9,7 @@ A **local-only Web IDE** built with Phoenix and LiveView for [Mosa Prolog](https
 ## Features
 
 - **Responsive Code Editor**: Powered by Monaco Editor (`live_monaco_editor`) with client-side editing, automatic `sessionStorage` persistence, and submit-only code synchronization (no per-keystroke WebSocket traffic).
+- **Context-Aware Prolog Code Completion**: Provides a 2-layer hybrid completion dictionary (`MosaIde.CompletionCatalog` + `MosaIde.CompletionLoader` + `MosaIdeWeb.CompletionController`) combining a `mosa 0.5.x`-compliant static catalog with dynamic `:- module/2` export extraction from local standard libraries. Supports directive, `library(...)`, `module:predicate`, and general goal contexts, Japanese predicates and variables, live extraction of user-defined predicates in the active buffer, and automatic suppression inside comments, quotes, and variable prefixes (`[A-Z_]`).
 - **Persistent `mosa` Sessions**: Manages an isolated `mosa` REPL process and temporary workspace per browser tab via Elixir `Port` and `GenServer` (`MosaIde.Session`).
 - **Asynchronous Execution & Real-Time Output**: Loads (`consult`) editor code and executes Prolog queries asynchronously with full UTF-8 support (including Japanese atoms and predicates).
 - **Integrated Test Runner (`mosatest`)**: Runs `test/3` suites in an isolated temporary directory via `MosaIde.TestRunner` with `stdout`/`stderr` separation, timeout / cancellation / tab-disconnect `SIGKILL` cleanup, and a **Test Results** tab displaying pass/fail summaries, failure details, and standard output / standard error.
@@ -40,6 +41,16 @@ Note: When a dedicated environment variable (`MOSATEST_BIN_PATH` / `MOSAC_BIN_PA
 
 ```sh
 export MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin"
+```
+
+For dynamic standard library completion, `MosaIde.CompletionLoader` discovers `.pl` standard library directories in the following order (falling back cleanly to the built-in `mosa 0.5.x` static catalog if none are found):
+
+1. `MOSA_LIB` environment variable (optional explicit path to a standard library directory)
+2. `<mosa_bin_dir>/lib` containing `.pl` files (preferring the symlink target's real directory when `mosa` is symlinked)
+3. `<mosa_bin_dir>/../lib` containing `.pl` files
+
+```sh
+export MOSA_LIB="$HOME/mosa-0.5.2-macos-arm64/lib"
 ```
 
 ## Getting Started
@@ -82,20 +93,24 @@ When `mosa`, `mosatest`, or `mosac` is not available via the configured environm
 mix test
 ```
 
-Check compilation warnings and code formatting:
+Check compilation warnings, code formatting, and client-side completion JS unit tests:
 
 ```sh
 mix compile --warnings-as-errors
 mix format --check-formatted
+node --test test/js/prolog_completion_test.mjs
 ```
 
 ## Architecture
 
 ```text
-[Browser] Monaco Editor + Query / Debug / Test / Build Forms (LiveView + Colocated JS Hooks)
+[Browser] Monaco Editor (mosa-prolog completion) + Query / Debug / Test / Build Forms (LiveView + Colocated JS Hooks)
     ↕ WebSocket (execute / debug / test / build / reset events only; editing stays client-side)
+    ↕ HTTP GET /editor/completions (application/json + ETag/304 + nosniff + CORP: same-origin)
     ↕ HTTP GET /builds/:token/download (application/octet-stream + attachment + nosniff)
-[Phoenix LiveView / Controller] MosaIdeWeb.EditorLive & BuildArtifactController
+[Phoenix LiveView / Controller] MosaIdeWeb.EditorLive, CompletionController & BuildArtifactController
+    ├──▶ [MosaIde.CompletionLoader] :persistent_term JSON/ETag cache, symlink-safe stdlib scan
+    │        └──▶ [MosaIde.CompletionCatalog] mosa 0.5.x static catalog + hybrid stdlib overlay
     ├──▶ [MosaIde.Session (GenServer)] consult / query, sentinel framing, SIGKILL recovery
     │        ↕ Elixir Port + MosaIde.QueryNormalizer / MosaIde.ProcessHelper
     │    [Local Binary] mosa (0.5.x persistent REPL)
