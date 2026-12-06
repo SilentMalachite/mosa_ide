@@ -86,5 +86,10 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
   - Step 5-2b: `lib/mosa_ide/debug_session.ex` / `test/mosa_ide/debug_session_test.exs`（`mosa` 対話デバッグセッション制御・ステップ実行・選択点待機・異常時復旧）
   - Step 5-2c: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（デバッガタブ・ステップ実行操作バー・トレース履歴・ゴールスタック・選択点 UI 統合と結合テスト）
   - レビュー対応: `TraceParser` / `QueryNormalizer` の選択点自由変数照合・ISO 16進／8進エスケープ対応、`DebugSession` のマルチバイト UTF-8 エコー境界保護・選択点再同期、`ProcessHelper` への共通処理集約（`Session` / `DebugSession` / `TraceParser` / `TestRunner`）、`EditorLive` のリープ（`l`）・クリア抑止・自動スクロール・停止中エラー状態整合・確定ピリオド結合、`README` / `SECURITY.md` 整合
-- [ ] **ビルド連携**: `mosac` を呼び出してネイティブ実行ファイルを出力する機能を追加する
+- [x] **ビルド連携**: `mosac` を呼び出してネイティブ実行ファイルを出力する機能を追加する
+  - Step 5-3a: `lib/mosa_ide/builder.ex` / `test/mosa_ide/builder_test.exs`（`mosac` 非同期隔離ビルド・出力ファイル名検証・子孫プロセスツリー `SIGKILL`・診断パース）
+  - Step 5-3b: `lib/mosa_ide/build_artifact_store.ex` / `lib/mosa_ide/application.ex` / `test/mosa_ide/build_artifact_store_test.exs`（`0o700`/`0o600` 乱数名保管ストア・256bit 不透明トークン・TTL／所有者監視・容量上限制御）
+  - Step 5-3c: `lib/mosa_ide_web/controllers/build_artifact_controller.ex` / `lib/mosa_ide_web/router.ex` / `test/mosa_ide_web/controllers/build_artifact_controller_test.exs`（`GET /builds/:token/download` の安全なバイナリ配信と `:requires_mosac` タグ設定）
+  - Step 5-3d: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（ビルドタブ・オプションフォーム・ダウンロードカード・診断一覧 UI 統合と結合テスト）
+  - レビュー対応: `ProcessHelper` への共通基盤・SHA-256 集約と一括 `kill -9` 化、`Builder` の `.pl` 拡張子禁止・かな範囲厳密化・`:on_artifact_cancel` 保護、`BuildArtifactStore` の `:ttl_ms` 上限検証、`BuildArtifactController` の `{:plug_conn, :sent}` 判定、`EditorLive` の中断競合ロールバック・`reset_session` 時の完了済み成果物保持・フォーム／ARIA 属性統一・結合テスト拡充、ドキュメント類整合
 - [ ] **入力補完**: `mosa-prolog` の組み込み述語および標準ライブラリ定義をエディタの補完辞書に登録する

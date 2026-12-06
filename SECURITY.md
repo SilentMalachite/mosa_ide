@@ -21,14 +21,14 @@ Security updates are applied to the latest state of the `main` branch.
 
 - **Local-only network binding**: Both `dev` (`config/dev.exs`) and `prod` (`config/runtime.exs`) bind strictly to `127.0.0.1` and allow WebSocket connections only from `localhost` and `127.0.0.1` origins.
 - **Expected behavior (out of scope)**:
-  - Both the `mosa` and `mosatest` backends run with the OS privileges of the user who starts `MosaIde` and support standard Prolog file I/O predicates (such as `open/3`).
-  - There is no user authentication or global concurrent session cap (each browser tab spawns one `mosa` process for normal execution and, when the debugger is used, spawns one additional `mosa` process on demand — up to 2 `mosa` processes per tab, each with a default 256 MiB heap limit). Because `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with `ulimit -f`), and `SIGKILL` termination.
+  - The `mosa`, `mosatest`, and `mosac` backends (including the C++ compiler toolchain invoked by `mosac`) run with the OS privileges of the user who starts `MosaIde`, and `mosa` / `mosatest` support standard Prolog file I/O predicates (such as `open/3`).
+  - There is no user authentication or global concurrent session cap (each browser tab spawns one `mosa` process for normal execution and, when the debugger is used, spawns one additional `mosa` process on demand — up to 2 `mosa` processes per tab, each with a default 256 MiB heap limit). Because `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with `ulimit -f`), and `SIGKILL` termination. For native builds, `MosaIde.Builder` enforces an isolated `0o700` temporary working directory, a default 60s timeout, a 1 MiB log limit, a 64 MiB artifact size limit, and batched `SIGKILL` termination of descendant compiler process trees; `MosaIde.BuildArtifactStore` keeps binaries under randomized `0o600` filenames behind 256-bit opaque tokens (default 10-minute TTL / max 24h, automatic deletion on owner tab exit; capped at 32 entries total, 3 per owner, and 256 MiB total) served via `GET /builds/:token/download` (`application/octet-stream`, `attachment`, `nosniff`).
   - Deploying this application on a public or untrusted network without an external authentication/isolation layer is unsupported.
 - **In-scope vulnerabilities**:
   - Cross-Site WebSocket Hijacking (CSWSH) or `:check_origin` bypasses
-  - Cross-Site Scripting (XSS) in the LiveView UI or output rendering
-  - Path traversal or unintended modification/deletion of files outside a session's or test runner's isolated temporary working directory (for example, bypassing `own_work_dir?` or `TestRunner` filename protections)
-  - Unbounded memory/process leaks or denial-of-service bugs triggered through normal UI inputs when bound locally
+  - Cross-Site Scripting (XSS) in the LiveView UI, output rendering, or build artifact download responses
+  - Path traversal, symlink bypasses, or unintended read/write/deletion of files outside a session's, test runner's, builder's, or artifact store's isolated temporary directory (for example, bypassing `own_work_dir?`, `TestRunner` filename protections, `MosaIde.Builder` output-name/artifact checks, or `MosaIde.BuildArtifactStore` token/store isolation)
+  - Unbounded memory, disk, or process leaks (including orphaned `mosac` compiler child processes or stored build artifacts) or denial-of-service bugs triggered through normal UI inputs when bound locally
 
 ### Reporting a Vulnerability
 
@@ -64,14 +64,14 @@ When reporting, please include as much of the following information as possible:
 
 - **ループバック限定待受とオリジン検証**: `dev` 環境（`config/dev.exs`）・`prod` 環境（`config/runtime.exs`）ともに既定で `127.0.0.1` のみにバインドし、WebSocket の接続元オリジンを `localhost` および `127.0.0.1` に限定しています。
 - **設計上の前提（報告対象外）**:
-  - バックエンドの `mosa` および `mosatest` プロセスはサーバー起動ユーザーの権限で動作し、Prolog のファイル入出力述語（`open/3` 等）を利用できます。
-  - ユーザー認証機能および同時セッション数の全体上限は設けていません（ブラウザタブ 1 つごとに通常実行用の `mosa` プロセスが 1 つ起動し、デバッガ利用時にはデバッグ用の `mosa` プロセスがオンデマンドで 1 つ追加起動します。タブあたり最大 2 プロセスで、既定ヒープ上限は各 256 MiB です）。なお、`mosatest` は `--heap-max` および `MOSA_HEAP_MAX` の対象外であるため、`MosaIde.TestRunner` が実行タイムアウト・出力バイト上限（`ulimit -f` 併用）・`SIGKILL` 強制停止によって保護します。
+  - バックエンドの `mosa`・`mosatest`・`mosac` プロセス（`mosac` が内部で起動する C++ コンパイラ等を含む）はサーバー起動ユーザーの権限で動作し、`mosa` / `mosatest` では Prolog のファイル入出力述語（`open/3` 等）を利用できます。
+  - ユーザー認証機能および同時セッション数の全体上限は設けていません（ブラウザタブ 1 つごとに通常実行用の `mosa` プロセスが 1 つ起動し、デバッガ利用時にはデバッグ用の `mosa` プロセスがオンデマンドで 1 つ追加起動します。タブあたり最大 2 プロセスで、既定ヒープ上限は各 256 MiB です）。`mosatest` は `--heap-max` および `MOSA_HEAP_MAX` の対象外であるため、`MosaIde.TestRunner` が実行タイムアウト・出力バイト上限（`ulimit -f` 併用）・`SIGKILL` 強制停止によって保護します。`mosac` ビルドは `MosaIde.Builder` が専用一時作業ディレクトリ（`0o700`）・既定 60 秒タイムアウト・ログ 1 MiB 上限・成果物 64 MiB 上限・子孫プロセスツリー一括 `SIGKILL` で保護し、生成バイナリは `MosaIde.BuildArtifactStore` が乱数名（`0o600`）と 256bit 不透明トークンで一時保管（既定 TTL 10 分／上限 24 時間、所有タブ終了時自動削除、最大 32 件・所有者あたり 3 件・総量 256 MiB）した上で、`GET /builds/:token/download`（`application/octet-stream`・`attachment`・`nosniff`）から配信します。
   - 適切な認証や隔離を行わずに不特定多数がアクセスできるネットワークへ公開する運用はサポート対象外です。
 - **報告対象となる脆弱性（In Scope）**:
   - WebSocket のオリジン検証回避（CSWSH）
-  - LiveView 画面や実行出力表示におけるクロスサイトスクリプティング（XSS）
-  - セッションまたはテストランナー専用の一時作業ディレクトリ外のファイルに対する意図しない読み書き・上書き・削除（外部 `:work_dir` 保護や `TestRunner` ファイル名検証のバイパス等）
-  - ローカル利用時の通常操作で発生するプロセスリークやメモリ枯渇・クラッシュ等の不具合
+  - LiveView 画面・実行出力表示・ビルド成果物ダウンロード応答におけるクロスサイトスクリプティング（XSS）
+  - セッション・テストランナー・ビルダー・成果物ストア専用の一時ディレクトリ外のファイルに対するパストラバーサル、シンボリックリンク悪用、意図しない読み書き・上書き・削除（外部 `:work_dir` / `:store_dir` 保護、`TestRunner` ファイル名検証、`MosaIde.Builder` 出力名／成果物検証、`MosaIde.BuildArtifactStore` トークン・保管領域隔離のバイパス等）
+  - ローカル利用時の通常操作で発生するプロセスリーク（`mosac` 子孫コンパイラプロセスの残留を含む）・保管成果物やディスク／メモリの枯渇・クラッシュ等の不具合
 
 ### 脆弱性の報告方法
 

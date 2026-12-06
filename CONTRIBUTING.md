@@ -19,7 +19,8 @@ Thank you for your interest in contributing to `MosaIde`!
 1. Ensure the required tools are installed:
    - Elixir 1.18+ (Erlang/OTP 27+)
    - Phoenix 1.8+
-   - Local `mosa` and `mosatest` binaries (`0.5.x`)
+   - Local `mosa`, `mosatest`, and `mosac` binaries (`0.5.x`)
+   - C++20 compiler toolchain (such as `clang++` or `g++`) when running `mosac` native build integration tests (`cmake` is optional; `mosac` uses it automatically when installed and falls back to invoking the compiler directly when absent)
 2. Install dependencies and build frontend assets:
 
    ```sh
@@ -37,7 +38,7 @@ Thank you for your interest in contributing to `MosaIde`!
 1. Fork the repository and create a focused branch from `main`.
 2. Keep changes small and self-contained (one clear purpose per pull request).
 3. Add or update `ExUnit` tests for every behavioral change:
-   - Tests that execute the real `mosa` binary must be tagged with `@tag :requires_mosa` (or `@describetag :requires_mosa` / `@moduletag :requires_mosa`), and tests that execute the real `mosatest` binary must be tagged with `@tag :requires_mosatest` (or `@describetag :requires_mosatest` / `@moduletag :requires_mosatest`), so environments without those binaries can automatically skip them.
+   - Tests that execute the real `mosa` binary must be tagged with `@tag :requires_mosa` (or `@describetag :requires_mosa` / `@moduletag :requires_mosa`), tests that execute the real `mosatest` binary must be tagged with `@tag :requires_mosatest` (or `@describetag :requires_mosatest` / `@moduletag :requires_mosatest`), and tests that execute the real `mosac` binary must be tagged with `@tag :requires_mosac` (or `@describetag :requires_mosac` / `@moduletag :requires_mosac`), so environments without those binaries (or without a usable C++20 build toolchain verified by `mosac toolchain`) can automatically skip them.
    - Pure unit tests and UI/validation LiveView tests should run without requiring external Mosa binaries.
 4. Ensure all quality gates pass before opening a pull request:
 
@@ -47,6 +48,7 @@ Thank you for your interest in contributing to `MosaIde`!
    MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
    MOSA_BIN_PATH=/nonexistent mix test
    MOSATEST_BIN_PATH=/nonexistent mix test
+   MOSAC_BIN_PATH=/nonexistent mix test
    ```
 
 5. Use the repository's Pull Request template and clearly describe your changes, motivation, and test results.
@@ -72,7 +74,8 @@ By contributing to `MosaIde`, you agree that your contributions will be licensed
 1. 必要なツールを用意します。
    - Elixir 1.18 以降（Erlang/OTP 27 以降）
    - Phoenix 1.8 以降
-   - ローカルの `mosa` および `mosatest` 実行ファイル（`0.5.x`）
+   - ローカルの `mosa`・`mosatest`・`mosac` 実行ファイル（`0.5.x`）
+   - C++20 コンパイラツールチェーン（`clang++` / `g++` 等、`mosac` 結合テストを実行する場合。`cmake` は任意で、インストールされていれば自動利用され未導入時はコンパイラを直接呼び出します）
 2. 依存関係の取得とアセット構築を行います。
 
    ```sh
@@ -90,7 +93,7 @@ By contributing to `MosaIde`, you agree that your contributions will be licensed
 1. リポジトリをフォークし、`main` ブランチから目的ごとに独立した作業ブランチを作成してください。
 2. 1 つの Pull Request に 1 つの目的を収め、レビューしやすい小さな差分に保ってください。
 3. 機能追加やバグ修正には、必ず `ExUnit` のテストを追加・更新してください。
-   - 実バイナリ `mosa` を起動するテストには `@tag :requires_mosa`（または `@describetag :requires_mosa` / `@moduletag :requires_mosa`）、実バイナリ `mosatest` を起動するテストには `@tag :requires_mosatest`（または `@describetag :requires_mosatest` / `@moduletag :requires_mosatest`）を付与し、該当バイナリ未導入環境で自動スキップできるようにしてください。
+   - 実バイナリ `mosa` を起動するテストには `@tag :requires_mosa`（または `@describetag :requires_mosa` / `@moduletag :requires_mosa`）、実バイナリ `mosatest` を起動するテストには `@tag :requires_mosatest`（または `@describetag :requires_mosatest` / `@moduletag :requires_mosatest`）、実バイナリ `mosac` を起動するテストには `@tag :requires_mosac`（または `@describetag :requires_mosac` / `@moduletag :requires_mosac`）を付与し、該当バイナリや `mosac toolchain` で検証される C++20 ビルドツールチェーンが未導入の環境で自動スキップできるようにしてください。
    - 入力検証や純粋ロジックのテストは外部バイナリなしで動作するように記述してください。
 4. Pull Request を作成する前に、以下の品質チェックがすべてパスすることを確認してください。
 
@@ -100,6 +103,7 @@ By contributing to `MosaIde`, you agree that your contributions will be licensed
    MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
    MOSA_BIN_PATH=/nonexistent mix test
    MOSATEST_BIN_PATH=/nonexistent mix test
+   MOSAC_BIN_PATH=/nonexistent mix test
    ```
 
 5. リポジトリの Pull Request テンプレートに沿って、変更内容・理由・テスト結果をわかりやすく記載してください。

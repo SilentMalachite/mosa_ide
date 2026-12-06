@@ -3,15 +3,23 @@ defmodule MosaIdeWeb.EditorLive do
   Mosa-Prolog Web IDE のメインエディタ画面（LiveView）。
 
   左ペインに Monaco Editor を用いたコードエディタ、右ペイン上部にクエリ入力欄、
-  右ペイン下部に「出力結果 / テスト結果 / デバッガ」の切り替えタブを配置する。
+  右ペイン下部に「出力結果 / テスト結果 / デバッガ / ビルド」の切り替えタブを配置する。
   文字入力はクライアント側で完結させ、クエリ実行・`mosatest` テスト実行・
-  ステップデバッグの操作時のみサーバーへイベントを通知する。
+  ステップデバッグ・`mosac` ネイティブビルドの操作時のみサーバーへイベントを通知する。
   """
   use MosaIdeWeb, :live_view
 
   require Logger
 
-  alias MosaIde.{DebugSession, ProcessHelper, Session, TestRunner, TraceParser}
+  alias MosaIde.{
+    BuildArtifactStore,
+    Builder,
+    DebugSession,
+    ProcessHelper,
+    Session,
+    TestRunner,
+    TraceParser
+  }
 
   # クエリ入力・コードサイズ・出力・トレース履歴の安全上限
   @max_query_length 4_096
@@ -81,6 +89,23 @@ defmodule MosaIdeWeb.EditorLive do
       |> assign(:debug_output_lines, [])
       |> assign(:debug_error, nil)
       |> assign(:debug_run_seq, 0)
+      |> assign(
+        :build_form,
+        to_form(
+          %{
+            "output_name" => "main",
+            "interactive" => "false",
+            "debug" => "false",
+            "verbose" => "false"
+          },
+          as: :build
+        )
+      )
+      |> assign(:build_status, :idle)
+      |> assign(:build_result, nil)
+      |> assign(:build_error, nil)
+      |> assign(:build_run_seq, 0)
+      |> assign(:pending_build_artifact_token, nil)
       |> stream(:outputs, [], dom_id: &"output-entry-#{&1.id}")
 
     # 静的レンダリング（connected? == false）では外部プロセスを起動せず、WebSocket 接続後のみセッションを開始する
@@ -99,6 +124,8 @@ defmodule MosaIdeWeb.EditorLive do
     _ = cancel_async(socket, :run_execution)
     _ = cancel_async(socket, :run_tests)
     _ = cancel_async(socket, :run_debug)
+    _ = cancel_async(socket, :run_build)
+    _ = BuildArtifactStore.delete_by_owner(self())
 
     if is_pid(socket.assigns[:session_pid]) do
       Session.stop(socket.assigns.session_pid)
@@ -288,7 +315,7 @@ defmodule MosaIdeWeb.EditorLive do
               aria-labelledby="results-pane-heading"
               class="flex flex-1 min-h-0 flex-col rounded-box border border-base-300 bg-base-100 shadow-sm"
             >
-              <h2 id="results-pane-heading" class="sr-only">出力結果・テスト結果・デバッガ</h2>
+              <h2 id="results-pane-heading" class="sr-only">出力結果・テスト結果・デバッガ・ビルド</h2>
 
               <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-base-300 px-4 py-2">
                 <div
@@ -360,6 +387,35 @@ defmodule MosaIdeWeb.EditorLive do
                       {debug_status_label(@debug_phase, @debug_busy?)}
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    id="tab-build"
+                    role="tab"
+                    tabindex={if @active_tab == :build, do: "0", else: "-1"}
+                    aria-selected={to_string(@active_tab == :build)}
+                    aria-controls="build-panel"
+                    phx-click="switch_tab"
+                    phx-value-tab="build"
+                    class={[
+                      "tab min-h-11 sm:min-h-8 gap-1.5 font-semibold",
+                      @active_tab == :build && "tab-active"
+                    ]}
+                  >
+                    <span>ビルド</span>
+                    <span
+                      :if={@build_status != :idle}
+                      id="build-tab-badge"
+                      class={[
+                        "badge badge-xs",
+                        build_status_badge_class(build_tab_badge_status(@build_status, @build_error))
+                      ]}
+                    >
+                      {build_status_label(
+                        build_tab_badge_status(@build_status, @build_error),
+                        @build_result
+                      )}
+                    </span>
+                  </button>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -427,6 +483,17 @@ defmodule MosaIdeWeb.EditorLive do
                   >
                     クリア
                   </button>
+
+                  <button
+                    :if={@active_tab == :build}
+                    type="button"
+                    id="clear-build-button"
+                    phx-click="clear_build"
+                    disabled={@build_status == :running}
+                    class="btn btn-ghost btn-xs min-h-11 sm:min-h-8"
+                  >
+                    クリア
+                  </button>
                 </div>
               </div>
 
@@ -489,6 +556,7 @@ defmodule MosaIdeWeb.EditorLive do
                 <div
                   :if={@test_status == :running}
                   id="test-running-indicator"
+                  role="status"
                   class="flex items-center gap-2 rounded-box border border-info/40 bg-info/10 p-3 text-info"
                 >
                   <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>
@@ -850,6 +918,263 @@ defmodule MosaIdeWeb.EditorLive do
                   >{Enum.join(@debug_output_lines, "\n")}</pre>
                 </div>
               </div>
+
+              <div
+                id="build-panel"
+                role="tabpanel"
+                tabindex="0"
+                aria-labelledby="tab-build"
+                aria-busy={to_string(@build_status == :running)}
+                hidden={@active_tab != :build}
+                class={[
+                  "flex-1 min-h-0 overflow-y-auto p-4 text-sm space-y-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50",
+                  @active_tab != :build && "hidden"
+                ]}
+              >
+                <.form
+                  for={@build_form}
+                  id="build-form"
+                  phx-submit="run_build"
+                  class="space-y-3 rounded-box border border-base-300 bg-base-200/70 p-3"
+                >
+                  <input
+                    type="hidden"
+                    id="build-code"
+                    name={@build_form[:code].name}
+                    value={@initial_code}
+                    phx-update="ignore"
+                  />
+
+                  <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
+                    <div class="flex-1 space-y-1">
+                      <label
+                        for="build-output-name"
+                        class="text-xs font-semibold text-base-content/80"
+                      >
+                        出力ファイル名（<code>-o</code>）
+                      </label>
+                      <input
+                        type="text"
+                        id="build-output-name"
+                        name={@build_form[:output_name].name}
+                        value={@build_form[:output_name].value}
+                        maxlength="64"
+                        autocomplete="off"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        placeholder="例: main / 二乗アプリ"
+                        class="input input-bordered input-sm w-full font-mono text-sm"
+                      />
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2">
+                      <button
+                        type="submit"
+                        id="run-build-button"
+                        disabled={@build_status == :running}
+                        aria-busy={to_string(@build_status == :running)}
+                        class="btn btn-primary btn-sm min-h-11 sm:min-h-9"
+                      >
+                        {if @build_status == :running, do: "ビルド中...", else: "ビルド実行"}
+                      </button>
+
+                      <button
+                        :if={@build_status == :running}
+                        type="button"
+                        id="cancel-build-button"
+                        phx-click="cancel_build"
+                        class="btn btn-outline btn-warning btn-sm min-h-11 sm:min-h-9"
+                      >
+                        ビルド中断
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-4 text-xs">
+                    <label class="inline-flex cursor-pointer items-center gap-1.5 min-h-8">
+                      <input type="hidden" name={@build_form[:interactive].name} value="false" />
+                      <input
+                        type="checkbox"
+                        id="build-option-interactive"
+                        name={@build_form[:interactive].name}
+                        value="true"
+                        checked={@build_form[:interactive].value in [true, "true"]}
+                        class="checkbox checkbox-xs checkbox-primary"
+                      />
+                      <span>対話モード（<code>--interactive</code>）</span>
+                    </label>
+
+                    <label class="inline-flex cursor-pointer items-center gap-1.5 min-h-8">
+                      <input type="hidden" name={@build_form[:debug].name} value="false" />
+                      <input
+                        type="checkbox"
+                        id="build-option-debug"
+                        name={@build_form[:debug].name}
+                        value="true"
+                        checked={@build_form[:debug].value in [true, "true"]}
+                        class="checkbox checkbox-xs checkbox-primary"
+                      />
+                      <span>デバッグ情報（<code>--debug</code>）</span>
+                    </label>
+
+                    <label class="inline-flex cursor-pointer items-center gap-1.5 min-h-8">
+                      <input type="hidden" name={@build_form[:verbose].name} value="false" />
+                      <input
+                        type="checkbox"
+                        id="build-option-verbose"
+                        name={@build_form[:verbose].name}
+                        value="true"
+                        checked={@build_form[:verbose].value in [true, "true"]}
+                        class="checkbox checkbox-xs checkbox-primary"
+                      />
+                      <span>詳細ログ（<code>--verbose</code>）</span>
+                    </label>
+                  </div>
+                </.form>
+
+                <div
+                  :if={@build_status == :running}
+                  id="build-running-indicator"
+                  role="status"
+                  class="flex items-center gap-2 rounded-box border border-info/40 bg-info/10 p-3 text-info"
+                >
+                  <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>
+                  <span><code>mosac</code> でネイティブ実行ファイルをビルドしています...</span>
+                </div>
+
+                <div
+                  :if={@build_error}
+                  id="build-error-alert"
+                  role="alert"
+                  class="alert alert-error text-sm"
+                >
+                  <span>{@build_error}</span>
+                </div>
+
+                <div
+                  :if={@build_status == :idle and is_nil(@build_result) and is_nil(@build_error)}
+                  id="build-empty-state"
+                  class="space-y-2 text-base-content/70"
+                >
+                  <p>
+                    「ビルド実行」を押すと、<code>mosac</code> でエディタ上のコードをネイティブ実行ファイルへコンパイルします。
+                  </p>
+                  <p class="font-mono text-xs text-base-content/60">
+                    例: :- initialization(main, main). main :- write('Hello'), nl. または --interactive を有効にしてビルド
+                  </p>
+                </div>
+
+                <div :if={@build_result} id="build-result-container" class="space-y-3">
+                  <div
+                    id="build-result-summary"
+                    role="status"
+                    class="flex flex-wrap items-center gap-2 rounded-box border border-base-300 bg-base-200/70 p-3"
+                  >
+                    <span
+                      id="build-result-status-badge"
+                      class={["badge badge-sm", build_status_badge_class(@build_result.status)]}
+                    >
+                      {build_status_label(@build_result.status, @build_result)}
+                    </span>
+                    <span class="font-semibold">{@build_result.summary}</span>
+                    <span class="text-xs text-base-content/60">
+                      （{@build_result.duration_ms} ms）
+                    </span>
+                  </div>
+
+                  <div
+                    :if={
+                      @build_result.status == :succeeded and is_binary(@build_result.artifact_token)
+                    }
+                    id="build-artifact-card"
+                    class="space-y-2 rounded-box border border-success/40 bg-success/10 p-3"
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="space-y-0.5">
+                        <p class="text-xs font-semibold">
+                          生成ファイル: <span class="font-mono">{@build_result.output_name}</span>
+                          <span
+                            :if={is_integer(@build_result.artifact_size)}
+                            class="text-base-content/70"
+                          >
+                            （{format_byte_size(@build_result.artifact_size)}）
+                          </span>
+                        </p>
+                        <p
+                          :if={is_binary(@build_result.artifact_sha256)}
+                          class="text-xs text-base-content/70"
+                        >
+                          SHA-256:
+                          <code id="build-artifact-sha256" class="break-all">{@build_result.artifact_sha256}</code>
+                        </p>
+                      </div>
+
+                      <a
+                        id="download-artifact-link"
+                        href={~p"/builds/#{@build_result.artifact_token}/download"}
+                        download={@build_result.output_name}
+                        class="btn btn-success btn-sm min-h-11 sm:min-h-9"
+                      >
+                        実行ファイルをダウンロード
+                      </a>
+                    </div>
+
+                    <p class="text-xs text-base-content/70">
+                      ダウンロード後は必要に応じて <code>chmod +x</code> を付与して実行できます（成果物はタブ終了または 10 分で自動削除されます）。
+                    </p>
+                  </div>
+
+                  <ul
+                    :if={@build_result.diagnostics != []}
+                    id="build-diagnostic-list"
+                    class="space-y-2"
+                  >
+                    <li
+                      :for={diag <- @build_result.diagnostics}
+                      id={"build-diagnostic-entry-#{diag.index}"}
+                      class="rounded-box border border-error/40 bg-error/10 p-3 text-error"
+                    >
+                      <p class="mb-1 text-xs font-semibold opacity-80">
+                        #{diag.index} — {diag.file}
+                      </p>
+                      <p class="font-mono text-xs whitespace-pre-wrap break-words">
+                        {diag.detail}
+                      </p>
+                    </li>
+                  </ul>
+
+                  <div
+                    :if={@build_result.stdout != ""}
+                    id="build-stdout-section"
+                    class="rounded-box border border-base-300 bg-base-200/50 p-3 space-y-1"
+                  >
+                    <h3 class="text-xs font-semibold text-base-content/70">標準出力</h3>
+                    <pre
+                      id="build-stdout-body"
+                      class="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs"
+                    >{@build_result.stdout}</pre>
+                  </div>
+
+                  <div
+                    :if={@build_result.unmatched_stderr != ""}
+                    id="build-stderr-section"
+                    class={[
+                      "rounded-box border p-3 space-y-1",
+                      if(@build_result.status == :succeeded,
+                        do: "border-base-300 bg-base-200/50",
+                        else: "border-error/40 bg-error/10 text-error"
+                      )
+                    ]}
+                  >
+                    <h3 class="text-xs font-semibold opacity-80">標準エラー出力</h3>
+                    <pre
+                      id="build-stderr-body"
+                      class="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs"
+                    >{@build_result.unmatched_stderr}</pre>
+                  </div>
+                </div>
+              </div>
             </section>
           </div>
         </div>
@@ -882,7 +1207,7 @@ defmodule MosaIdeWeb.EditorLive do
               const currentCode = this.getCurrentCode()
               if (currentCode === null) return
 
-              for (const inputId of ["prolog-code", "test-code", "debug-code"]) {
+              for (const inputId of ["prolog-code", "test-code", "debug-code", "build-code"]) {
                 const codeInput = document.getElementById(inputId)
                 if (codeInput) {
                   codeInput.value = currentCode
@@ -918,7 +1243,12 @@ defmodule MosaIdeWeb.EditorLive do
             // LiveView の submit ハンドラより先に発火させて隠しフィールドへ最新コードを入れる
             this.onDocumentSubmit = (ev) => {
               const id = ev.target && ev.target.id
-              if (id === "query-form" || id === "test-runner-form" || id === "debug-start-form") {
+              if (
+                id === "query-form" ||
+                id === "test-runner-form" ||
+                id === "debug-start-form" ||
+                id === "build-form"
+              ) {
                 this.saveNow()
                 this.syncCodeInput()
                 if (id === "debug-start-form") {
@@ -1202,6 +1532,10 @@ defmodule MosaIdeWeb.EditorLive do
     {:noreply, assign(socket, :active_tab, :debug)}
   end
 
+  def handle_event("switch_tab", %{"tab" => "build"}, socket) do
+    {:noreply, assign(socket, :active_tab, :build)}
+  end
+
   def handle_event("switch_tab", _params, socket) do
     {:noreply, socket}
   end
@@ -1308,14 +1642,72 @@ defmodule MosaIdeWeb.EditorLive do
     end
   end
 
+  def handle_event("run_build", %{"build" => build_params}, socket) when is_map(build_params) do
+    case extract_build_params(build_params, socket.assigns.code) do
+      {:ok, code, raw_output_name, opts_map} ->
+        socket = maybe_preserve_build_form(socket, raw_output_name, opts_map)
+
+        with :ok <- validate_code_size(code),
+             {:ok, output_name} <- validate_build_output_name(raw_output_name) do
+          handle_validated_run_build(code, output_name, opts_map, socket)
+        else
+          {:error, message} ->
+            {:noreply, assign_build_validation_error(socket, message)}
+        end
+
+      {:error, :invalid_payload} ->
+        {:noreply, assign_build_validation_error(socket, "不正なビルド実行リクエストを受信しました。")}
+    end
+  end
+
+  def handle_event("run_build", _params, socket) do
+    {:noreply, assign_build_validation_error(socket, "不正なビルド実行リクエストを受信しました。")}
+  end
+
+  def handle_event("cancel_build", _params, socket) do
+    if socket.assigns.build_status == :running do
+      _ = maybe_delete_artifact(socket.assigns.build_result)
+      _ = maybe_delete_token(socket.assigns[:pending_build_artifact_token])
+
+      {:noreply,
+       socket
+       |> cancel_async(:run_build)
+       |> update(:build_run_seq, &(&1 + 1))
+       |> assign(:build_status, :idle)
+       |> assign(:build_result, nil)
+       |> assign(:build_error, "ビルドの実行を中断しました。")
+       |> assign(:pending_build_artifact_token, nil)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("clear_build", _params, socket) do
+    if socket.assigns.build_status == :running do
+      {:noreply, socket}
+    else
+      _ = maybe_delete_artifact(socket.assigns.build_result)
+      _ = maybe_delete_token(socket.assigns[:pending_build_artifact_token])
+
+      {:noreply,
+       socket
+       |> assign(:build_status, :idle)
+       |> assign(:build_result, nil)
+       |> assign(:build_error, nil)
+       |> assign(:pending_build_artifact_token, nil)}
+    end
+  end
+
   @impl true
   def handle_event("reset_session", _params, socket) do
     was_running? =
       socket.assigns.status == :running or
         socket.assigns.test_status == :running or
-        socket.assigns.debug_busy?
+        socket.assigns.debug_busy? or
+        socket.assigns.build_status == :running
 
     was_test_running? = socket.assigns.test_status == :running
+    was_build_running? = socket.assigns.build_status == :running
 
     socket =
       socket
@@ -1323,6 +1715,7 @@ defmodule MosaIdeWeb.EditorLive do
       |> cancel_async(:run_execution)
       |> update(:run_seq, &(&1 + 1))
       |> maybe_cancel_running_tests(was_test_running?)
+      |> maybe_cancel_running_build(was_build_running?)
       |> reset_debug_state()
       |> restart_or_reset_session()
       |> stream(:outputs, [], reset: true)
@@ -1521,7 +1914,108 @@ defmodule MosaIdeWeb.EditorLive do
     end
   end
 
+  def handle_async(:run_build, {:exit, {:shutdown, :cancel}}, socket) do
+    {:noreply, socket}
+  end
+
+  def handle_async(
+        :run_build,
+        {:ok, {seq, result}},
+        %{assigns: %{build_run_seq: current_seq}} = socket
+      )
+      when seq != current_seq do
+    cleanup_orphaned_build_result(result)
+    {:noreply, socket}
+  end
+
+  def handle_async(:run_build, {:ok, {seq, result}}, %{assigns: %{build_run_seq: seq}} = socket) do
+    pending_token = socket.assigns[:pending_build_artifact_token]
+
+    socket =
+      case result do
+        {:ok, build_result} ->
+          artifact_token = extract_artifact_token(build_result.artifact_result)
+
+          if pending_token != artifact_token do
+            _ = maybe_delete_token(pending_token)
+          end
+
+          # LiveView のメモリ常駐量を抑えるため、UI 表示に必要なキーのみを assigns へ保持する
+          ui_result =
+            build_result
+            |> Map.take([
+              :status,
+              :exit_status,
+              :duration_ms,
+              :output_name,
+              :artifact_size,
+              :artifact_sha256,
+              :diagnostics,
+              :diagnostic_count,
+              :stdout,
+              :unmatched_stderr,
+              :summary
+            ])
+            |> Map.put(:artifact_token, artifact_token)
+
+          socket
+          |> assign(:build_status, ui_result.status)
+          |> assign(:build_result, ui_result)
+          |> assign(:build_error, nil)
+          |> assign(:pending_build_artifact_token, nil)
+
+        {:error, reason} ->
+          _ = maybe_delete_token(pending_token)
+
+          socket
+          |> assign(:build_status, :error)
+          |> assign(:build_result, nil)
+          |> assign(:build_error, format_build_error(reason))
+          |> assign(:pending_build_artifact_token, nil)
+      end
+
+    {:noreply, socket}
+  end
+
+  def handle_async(:run_build, {:exit, reason}, socket) do
+    if socket.assigns.build_status == :running do
+      Logger.warning("EditorLive のビルド非同期タスクが異常終了しました: #{inspect(reason)}")
+      _ = maybe_delete_token(socket.assigns[:pending_build_artifact_token])
+
+      {:noreply,
+       socket
+       |> assign(:build_status, :error)
+       |> assign(:build_result, nil)
+       |> assign(:build_error, "ビルドの実行中に予期しないエラーが発生しました。")
+       |> assign(:pending_build_artifact_token, nil)}
+    else
+      {:noreply, socket}
+    end
+  end
+
   @impl true
+  def handle_info({:build_artifact_registered, seq, token}, socket)
+      when is_integer(seq) and is_binary(token) do
+    cond do
+      socket.assigns.build_run_seq == seq and socket.assigns.build_status == :running ->
+        if socket.assigns[:pending_build_artifact_token] != token do
+          _ = maybe_delete_token(socket.assigns[:pending_build_artifact_token])
+        end
+
+        {:noreply, assign(socket, :pending_build_artifact_token, token)}
+
+      socket.assigns.build_run_seq == seq and
+          match?(%{artifact_token: ^token}, socket.assigns.build_result) ->
+        # handle_async 完了の方が先に到着済みの同一トークンは有効な成果物として保持する
+        {:noreply, socket}
+
+      true ->
+        # 既にキャンセル・リセット・再ビルド済みの孤児トークンを即座に回収する
+        _ = BuildArtifactStore.delete(token)
+        {:noreply, socket}
+    end
+  end
+
   def handle_info({:DOWN, ref, :process, pid, reason}, socket) do
     cond do
       socket.assigns.session_pid == pid and socket.assigns.session_ref == ref ->
@@ -2376,4 +2870,300 @@ defmodule MosaIdeWeb.EditorLive do
     do: "Mosa デバッグプロセスが異常終了しました（終了コード: #{status}）。"
 
   defp format_debug_error(reason), do: format_execution_error(reason)
+
+  # ビルド実行用ヘルパー群
+  defp handle_validated_run_build(code, output_name, opts_map, socket) do
+    if socket.assigns.build_status == :running do
+      {:noreply,
+       socket
+       |> assign(:active_tab, :build)
+       |> assign(:build_error, "現在ビルドを実行中です。完了を待つか「ビルド中断」を押してください。")}
+    else
+      _ = maybe_delete_artifact(socket.assigns.build_result)
+      _ = maybe_delete_token(socket.assigns[:pending_build_artifact_token])
+      build_run_seq = socket.assigns.build_run_seq + 1
+      lv_pid = self()
+
+      {:noreply,
+       socket
+       |> clear_flash()
+       |> assign(:code, code)
+       |> assign(:active_tab, :build)
+       |> assign(:build_form, build_form_from_values(output_name, opts_map))
+       |> assign(:build_status, :running)
+       |> assign(:build_result, nil)
+       |> assign(:build_error, nil)
+       |> assign(:build_run_seq, build_run_seq)
+       |> assign(:pending_build_artifact_token, nil)
+       |> start_async(:run_build, fn ->
+         async_pid = self()
+
+         result =
+           Builder.build(code,
+             output_name: output_name,
+             interactive: opts_map.interactive,
+             debug: opts_map.debug,
+             verbose: opts_map.verbose,
+             owner: lv_pid,
+             on_artifact: fn artifact_path, metadata ->
+               case BuildArtifactStore.put(artifact_path, metadata, owner: lv_pid) do
+                 {:ok, artifact_info} ->
+                   # 保管処理の途中で cancel_build / reset_session により非同期タスクが終了していた場合は孤児成果物を即座に削除する
+                   if Process.alive?(async_pid) do
+                     # File.rm_rf 実行中のキャンセル競合でも即座に回収できるよう LiveView 側へ登録トークンを通知する
+                     send(
+                       lv_pid,
+                       {:build_artifact_registered, build_run_seq, artifact_info.token}
+                     )
+
+                     {:ok, artifact_info}
+                   else
+                     _ = BuildArtifactStore.delete(artifact_info.token)
+                     {:error, :cancelled}
+                   end
+
+                 {:error, _reason} = error ->
+                   error
+               end
+             end,
+             on_artifact_cancel: fn
+               %{token: token} when is_binary(token) ->
+                 _ = BuildArtifactStore.delete(token)
+                 :ok
+
+               _other ->
+                 :ok
+             end
+           )
+
+         {build_run_seq, result}
+       end)}
+    end
+  end
+
+  defp extract_build_params(params, fallback_code) do
+    with {:ok, code} <- extract_test_code(params, fallback_code),
+         {:ok, output_name} <- extract_build_output_name(params),
+         {:ok, interactive} <- extract_build_boolean(params, "interactive"),
+         {:ok, debug} <- extract_build_boolean(params, "debug"),
+         {:ok, verbose} <- extract_build_boolean(params, "verbose") do
+      {:ok, code, output_name, %{interactive: interactive, debug: debug, verbose: verbose}}
+    end
+  end
+
+  defp extract_build_output_name(params) do
+    case Map.fetch(params, "output_name") do
+      {:ok, name} when is_binary(name) -> {:ok, name}
+      :error -> {:ok, "main"}
+      _invalid -> {:error, :invalid_payload}
+    end
+  end
+
+  defp extract_build_boolean(params, key) do
+    case Map.fetch(params, key) do
+      :error -> {:ok, false}
+      {:ok, true} -> {:ok, true}
+      {:ok, "true"} -> {:ok, true}
+      {:ok, false} -> {:ok, false}
+      {:ok, "false"} -> {:ok, false}
+      _invalid -> {:error, :invalid_payload}
+    end
+  end
+
+  defp validate_build_output_name(output_name) do
+    case Builder.validate_output_name(output_name) do
+      {:ok, normalized} ->
+        {:ok, normalized}
+
+      {:error, :invalid_output_name} ->
+        {:error,
+         "出力ファイル名（-o）が不正です。1〜64文字の英数字・日本語（2文字目以降は . _ - 可）を指定してください（末尾の . や ..、.pl 拡張子は不可）。"}
+    end
+  end
+
+  defp maybe_preserve_build_form(socket, output_name, opts_map) do
+    if socket.assigns.build_status != :running do
+      preserved_output_name =
+        if safe_display_output_name?(output_name) do
+          output_name
+        else
+          socket.assigns.build_form[:output_name].value || "main"
+        end
+
+      assign(socket, :build_form, build_form_from_values(preserved_output_name, opts_map))
+    else
+      socket
+    end
+  end
+
+  defp safe_display_output_name?(name) when is_binary(name) do
+    String.valid?(name) and
+      not String.contains?(name, <<0>>) and
+      String.length(name) <= 64
+  end
+
+  defp safe_display_output_name?(_invalid), do: false
+
+  defp build_form_from_values(output_name, opts_map) do
+    to_form(
+      %{
+        "output_name" => output_name,
+        "interactive" => to_string(opts_map.interactive),
+        "debug" => to_string(opts_map.debug),
+        "verbose" => to_string(opts_map.verbose)
+      },
+      as: :build
+    )
+  end
+
+  defp assign_build_validation_error(socket, message) do
+    socket =
+      socket
+      |> assign(:active_tab, :build)
+      |> assign(:build_error, message)
+
+    # 実行中や直前のビルド結果・成果物が存在する場合は送信前バリデーションエラーで破棄しない
+    if socket.assigns.build_status == :running or not is_nil(socket.assigns.build_result) do
+      socket
+    else
+      assign(socket, :build_status, :error)
+    end
+  end
+
+  defp maybe_cancel_running_build(socket, true) do
+    _ = maybe_delete_artifact(socket.assigns.build_result)
+    _ = maybe_delete_token(socket.assigns[:pending_build_artifact_token])
+
+    socket
+    |> cancel_async(:run_build)
+    |> update(:build_run_seq, &(&1 + 1))
+    |> assign(:build_status, :idle)
+    |> assign(:build_result, nil)
+    |> assign(:build_error, nil)
+    |> assign(:pending_build_artifact_token, nil)
+  end
+
+  defp maybe_cancel_running_build(socket, false) do
+    # 完了済みビルド結果と成果物を保持しつつ、直前の送信前バリデーションエラー等の残留表示をクリアする
+    if not is_nil(socket.assigns.build_result) and not is_nil(socket.assigns.build_error) do
+      assign(socket, :build_error, nil)
+    else
+      socket
+    end
+  end
+
+  defp extract_artifact_token(%{token: token}) when is_binary(token), do: token
+  defp extract_artifact_token(_other), do: nil
+
+  defp maybe_delete_artifact(%{artifact_token: token}) when is_binary(token) do
+    maybe_delete_token(token)
+  end
+
+  defp maybe_delete_artifact(_other), do: :ok
+
+  defp maybe_delete_token(token) when is_binary(token) do
+    _ = BuildArtifactStore.delete(token)
+    :ok
+  end
+
+  defp maybe_delete_token(_other), do: :ok
+
+  defp cleanup_orphaned_build_result({:ok, %{artifact_result: %{token: token}}})
+       when is_binary(token) do
+    _ = BuildArtifactStore.delete(token)
+    :ok
+  end
+
+  defp cleanup_orphaned_build_result(_other), do: :ok
+
+  defp format_build_error(:not_found),
+    do: "mosac バイナリが見つかりません。環境変数 MOSAC_BIN_PATH または MOSA_BIN_PATH、あるいは PATH を確認してください。"
+
+  defp format_build_error({:not_found, path}),
+    do: "mosac バイナリが見つかりません: #{path}"
+
+  defp format_build_error({:not_executable, path}),
+    do: "mosac バイナリに実行権限がありません: #{path}"
+
+  defp format_build_error({:unsupported_version, version}),
+    do: "非対応の mosac バージョンです（#{inspect(version)}）。"
+
+  defp format_build_error(:version_check_timeout),
+    do: "mosac のバージョン確認がタイムアウトしました。"
+
+  defp format_build_error(:timeout),
+    do: "ビルドがタイムアウトしたため中断しました。"
+
+  defp format_build_error(:output_overflow),
+    do: "ビルド出力サイズが上限を超過したため中断しました。"
+
+  defp format_build_error(:invalid_utf8),
+    do: "無効な UTF-8 文字列が含まれています。"
+
+  defp format_build_error(:invalid_source),
+    do: "ソースコードに利用できない制御文字が含まれています。"
+
+  defp format_build_error(:invalid_output_name),
+    do: "出力ファイル名（-o）が不正です。1〜64文字の英数字・日本語（2文字目以降は . _ - 可）を指定してください。"
+
+  defp format_build_error({:artifact_too_large, size, limit}),
+    do: "生成された実行ファイルのサイズが上限を超えています（#{format_byte_size(size)} / 上限 #{format_byte_size(limit)}）。"
+
+  defp format_build_error(:artifact_missing),
+    do: "ビルドは終了しましたが、生成された実行ファイルを確認できませんでした。"
+
+  defp format_build_error({:artifact_callback_failed, :store_full}),
+    do: "ビルド成果物ストアの容量または件数上限に達しているため保管できませんでした。"
+
+  defp format_build_error({:artifact_callback_failed, :not_running}),
+    do: "ビルド成果物ストアが停止しているため保管できませんでした。"
+
+  defp format_build_error({:artifact_callback_failed, reason}),
+    do: "ビルド成果物の保管中にエラーが発生しました: #{inspect(reason)}"
+
+  defp format_build_error({:write_failed, reason}),
+    do: "ビルド用一時ファイルの書き出しに失敗しました: #{inspect(reason)}"
+
+  defp format_build_error({:work_dir_error, reason}),
+    do: "ビルド用一時ディレクトリの作成に失敗しました: #{inspect(reason)}"
+
+  defp format_build_error({:spawn_failed, reason}),
+    do: "mosac プロセスの起動に失敗しました: #{inspect(reason)}"
+
+  defp format_build_error(:cancelled),
+    do: "ビルドの実行を中断しました。"
+
+  defp format_build_error(other),
+    do: "ビルドの実行エラーが発生しました: #{inspect(other)}"
+
+  defp build_tab_badge_status(status, error) when status != :running and not is_nil(error),
+    do: :error
+
+  defp build_tab_badge_status(status, _error), do: status
+
+  defp build_status_label(:idle, _result), do: "未実行"
+  defp build_status_label(:running, _result), do: "ビルド中..."
+  defp build_status_label(:succeeded, _result), do: "成功"
+
+  defp build_status_label(:failed, %{diagnostic_count: count}) when count > 0,
+    do: "失敗 (#{count}件)"
+
+  defp build_status_label(:failed, _result), do: "失敗"
+  defp build_status_label(:error, _result), do: "エラー"
+
+  defp build_status_badge_class(:idle), do: "badge-ghost"
+  defp build_status_badge_class(:running), do: "badge-info"
+  defp build_status_badge_class(:succeeded), do: "badge-success"
+  defp build_status_badge_class(:failed), do: "badge-error"
+  defp build_status_badge_class(:error), do: "badge-error"
+
+  defp format_byte_size(bytes) when is_integer(bytes) and bytes < 1024, do: "#{bytes} B"
+
+  defp format_byte_size(bytes) when is_integer(bytes) and bytes < 1_048_576 do
+    "#{:erlang.float_to_binary(bytes / 1024, decimals: 1)} KB"
+  end
+
+  defp format_byte_size(bytes) when is_integer(bytes) do
+    "#{:erlang.float_to_binary(bytes / 1_048_576, decimals: 2)} MB"
+  end
 end

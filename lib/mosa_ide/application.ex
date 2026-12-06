@@ -11,6 +11,7 @@ defmodule MosaIde.Application do
       MosaIdeWeb.Telemetry,
       {DNSCluster, query: Application.get_env(:mosa_ide, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: MosaIde.PubSub},
+      MosaIde.BuildArtifactStore,
       # Start a worker by calling: MosaIde.Worker.start_link(arg)
       # {MosaIde.Worker, arg},
       # Start to serve requests, typically the last entry

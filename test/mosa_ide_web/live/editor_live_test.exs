@@ -4,7 +4,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
   import ExUnit.CaptureLog
   import Phoenix.LiveViewTest
 
-  alias MosaIde.{DebugSession, Session}
+  alias MosaIde.{BuildArtifactStore, DebugSession, Session}
 
   describe "エディタ画面の初期表示とマウント" do
     test "GET ~p\"/editor\" で HTTP 200 と lang=\"ja\" を返し、LiveView をマウントできること", %{
@@ -750,7 +750,11 @@ defmodule MosaIdeWeb.EditorLiveTest do
     } do
       {:ok, view, html} = live(conn, ~p"/editor")
 
-      assert has_element?(view, "h2#results-pane-heading", "出力結果・テスト結果・デバッガ")
+      assert has_element?(
+               view,
+               "h2#results-pane-heading",
+               "出力結果・テスト結果・デバッガ・ビルド"
+             )
 
       assert has_element?(
                view,
@@ -1047,7 +1051,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
       assert has_element?(view, "#test-tab-badge", "実行中...")
       assert has_element?(view, "#run-tests-button[disabled][aria-busy=\"true\"]", "テスト実行中...")
       assert has_element?(view, "#test-runner-panel[aria-busy=\"true\"]")
-      assert has_element?(view, "#test-running-indicator")
+      assert has_element?(view, "#test-running-indicator[role=\"status\"]")
       assert has_element?(view, "#cancel-tests-button")
 
       # 実行中の二重送信は拒否され実行中状態を維持すること
@@ -1128,7 +1132,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
       """
 
       render_hook(view, "run_tests", %{"test_run" => %{"code" => infinite_code}})
-      assert has_element?(view, "#test-running-indicator")
+      assert has_element?(view, "#test-running-indicator[role=\"status\"]")
 
       # mosatest が実際に起動して一時作業ディレクトリ上で無限ループへ入ったことを確認する
       assert wait_until(fn -> File.regular?(marker_file) end)
@@ -1775,6 +1779,733 @@ defmodule MosaIdeWeb.EditorLiveTest do
     end
   end
 
+  describe "ビルドパネル UI と入力検証" do
+    test "ビルドタブ・フォーム・入力支援無効化属性・初期空状態が表示されアクセシビリティ属性が正しいこと", %{
+      conn: conn
+    } do
+      {:ok, view, html} = live(conn, ~p"/editor")
+
+      assert has_element?(
+               view,
+               "button#tab-build[type=\"button\"][role=\"tab\"][tabindex=\"-1\"][aria-selected=\"false\"][aria-controls=\"build-panel\"]",
+               "ビルド"
+             )
+
+      assert has_element?(
+               view,
+               "#build-panel[role=\"tabpanel\"][tabindex=\"0\"][aria-labelledby=\"tab-build\"][aria-busy=\"false\"][hidden]"
+             )
+
+      assert has_element?(view, "form#build-form")
+      refute has_element?(view, "form#build-form[phx-change]")
+      refute has_element?(view, "input#build-output-name[phx-change]")
+
+      assert has_element?(
+               view,
+               "input#build-code[type=\"hidden\"][name=\"build[code]\"][phx-update=\"ignore\"]"
+             )
+
+      assert has_element?(
+               view,
+               "input#build-output-name[type=\"text\"][name=\"build[output_name]\"][value=\"main\"][maxlength=\"64\"][autocomplete=\"off\"][autocorrect=\"off\"][autocapitalize=\"none\"][spellcheck=\"false\"]"
+             )
+
+      assert has_element?(
+               view,
+               "input#build-option-interactive[type=\"checkbox\"][name=\"build[interactive]\"][value=\"true\"]"
+             )
+
+      assert has_element?(
+               view,
+               "input#build-option-debug[type=\"checkbox\"][name=\"build[debug]\"][value=\"true\"]"
+             )
+
+      assert has_element?(
+               view,
+               "input#build-option-verbose[type=\"checkbox\"][name=\"build[verbose]\"][value=\"true\"]"
+             )
+
+      assert has_element?(
+               view,
+               "button#run-build-button[type=\"submit\"][aria-busy=\"false\"]",
+               "ビルド実行"
+             )
+
+      assert has_element?(view, "#build-empty-state")
+      refute has_element?(view, "#build-tab-badge")
+      refute has_element?(view, "button#clear-build-button")
+
+      [initial_build_code] =
+        html
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("input#build-code")
+        |> LazyHTML.attribute("value")
+
+      assert initial_build_code =~ "grandparent(X, Z) :-"
+    end
+
+    test "ビルドタブの切り替えとクリアボタン切り替えが機能し、エディタ DOM ID が保持されること", %{
+      conn: conn
+    } do
+      {:ok, view, initial_html} = live(conn, ~p"/editor")
+      initial_ids = extract_editor_ids(initial_html)
+
+      view |> element("#tab-build") |> render_click()
+
+      assert has_element?(view, "button#tab-output[tabindex=\"-1\"][aria-selected=\"false\"]")
+      assert has_element?(view, "button#tab-build[tabindex=\"0\"][aria-selected=\"true\"]")
+      assert has_element?(view, "#output-tabpanel[hidden]")
+      refute has_element?(view, "#build-panel[hidden]")
+      refute has_element?(view, "button#clear-output-button")
+      assert has_element?(view, "button#clear-build-button")
+      assert extract_editor_ids(render(view)) == initial_ids
+
+      view |> element("#tab-output") |> render_click()
+
+      assert has_element?(view, "button#tab-output[tabindex=\"0\"][aria-selected=\"true\"]")
+      assert has_element?(view, "#build-panel[hidden]")
+      assert has_element?(view, "button#clear-output-button")
+      refute has_element?(view, "button#clear-build-button")
+      assert extract_editor_ids(render(view)) == initial_ids
+    end
+
+    test "run_build への不正ペイロード・不正出力名・コードサイズ超過時にクラッシュせずエラー表示すること", %{
+      conn: conn
+    } do
+      {:ok, view, initial_html} = live(conn, ~p"/editor")
+      initial_ids = extract_editor_ids(initial_html)
+
+      for invalid_payload <- [
+            %{},
+            %{"build" => %{"code" => 123}},
+            %{"build" => %{"output_name" => 123}},
+            %{"build" => %{"interactive" => "invalid_bool"}}
+          ] do
+        render_hook(view, "run_build", invalid_payload)
+
+        assert has_element?(
+                 view,
+                 "#build-error-alert",
+                 "不正なビルド実行リクエストを受信しました。"
+               )
+
+        assert has_element?(view, "button#tab-build[aria-selected=\"true\"]")
+        assert extract_editor_ids(render(view)) == initial_ids
+      end
+
+      for bad_output_name <- [
+            "",
+            "../evil",
+            "main.pl",
+            "MAIN.PL",
+            "other.pl",
+            "main.",
+            "アプリ.",
+            String.duplicate("a", 65),
+            "app\0",
+            <<0xFF, 0xFE>>
+          ] do
+        render_hook(view, "run_build", %{
+          "build" => %{"output_name" => bad_output_name, "code" => "main."}
+        })
+
+        assert has_element?(view, "#build-error-alert", "出力ファイル名（-o）が不正です。")
+        assert has_element?(view, "#build-tab-badge", "エラー")
+        assert extract_editor_ids(render(view)) == initial_ids
+      end
+
+      # 65 文字・ヌルバイト・非 UTF-8 の不正出力名はフォームに保持しない一方、同時に変更した有効なチェックボックス値は保持すること
+      render_hook(view, "run_build", %{
+        "build" => %{
+          "output_name" => String.duplicate("a", 65),
+          "code" => "main.",
+          "interactive" => "true",
+          "debug" => "true",
+          "verbose" => "true"
+        }
+      })
+
+      assert has_element?(view, "#build-error-alert", "出力ファイル名（-o）が不正です。")
+      build_form = :sys.get_state(view.pid).socket.assigns.build_form
+      form_output_name = build_form[:output_name].value
+      refute form_output_name == String.duplicate("a", 65)
+      refute String.contains?(form_output_name, <<0>>)
+      assert String.valid?(form_output_name)
+      assert has_element?(view, "#build-option-interactive[checked]")
+      assert has_element?(view, "#build-option-debug[checked]")
+      assert has_element?(view, "#build-option-verbose[checked]")
+
+      oversized_code = String.duplicate("a", 262_145)
+
+      render_hook(view, "run_build", %{
+        "build" => %{"output_name" => "valid_app", "code" => oversized_code}
+      })
+
+      assert has_element?(
+               view,
+               "#build-error-alert",
+               "コードのデータサイズが大きすぎます（最大 256 KB まで）。"
+             )
+
+      stored_code = :sys.get_state(view.pid).socket.assigns.code
+      assert byte_size(stored_code) < 262_144
+      assert :sys.get_state(view.pid).socket.assigns.build_form[:output_name].value == "valid_app"
+
+      view |> element("#clear-build-button") |> render_click()
+      refute has_element?(view, "#build-error-alert")
+      assert has_element?(view, "#build-empty-state")
+      refute has_element?(view, "#build-tab-badge")
+      assert extract_editor_ids(render(view)) == initial_ids
+    end
+
+    test "陳腐化した seq のビルド完了で孤児成果物が即座に削除され、非同期異常終了・キャンセル終了も安全に処理されること" do
+      tmp_file =
+        Path.join(
+          System.tmp_dir!(),
+          "editor_live_orphan_#{System.unique_integer([:positive, :monotonic])}.bin"
+        )
+
+      File.write!(tmp_file, "dummy-binary-payload")
+      on_exit(fn -> File.rm(tmp_file) end)
+
+      assert {:ok, artifact_info} =
+               BuildArtifactStore.put(tmp_file, %{output_name: "stale_app"}, owner: self())
+
+      assert {:ok, _} = BuildArtifactStore.fetch(artifact_info.token)
+
+      base_socket = %Phoenix.LiveView.Socket{
+        assigns: %{
+          __changed__: %{},
+          build_run_seq: 5,
+          build_status: :running,
+          build_result: nil,
+          build_error: nil,
+          pending_build_artifact_token: nil
+        }
+      }
+
+      # 1. 陳腐化した seq (4 != 5) の完了では assigns を変えず孤児トークンをストアから即座に削除すること
+      assert {:noreply, ^base_socket} =
+               MosaIdeWeb.EditorLive.handle_async(
+                 :run_build,
+                 {:ok, {4, {:ok, %{artifact_result: artifact_info}}}},
+                 base_socket
+               )
+
+      assert {:error, :not_found} = BuildArtifactStore.fetch(artifact_info.token)
+
+      # 2. {:exit, {:shutdown, :cancel}} は状態を変化させず無視すること
+      assert {:noreply, ^base_socket} =
+               MosaIdeWeb.EditorLive.handle_async(
+                 :run_build,
+                 {:exit, {:shutdown, :cancel}},
+                 base_socket
+               )
+
+      # 3. 実行中の非同期異常終了 {:exit, :boom} では警告ログを出しエラー状態へ遷移すること
+      log =
+        capture_log(fn ->
+          {:noreply, errored_socket} =
+            MosaIdeWeb.EditorLive.handle_async(:run_build, {:exit, :boom}, base_socket)
+
+          assert errored_socket.assigns.build_status == :error
+          assert errored_socket.assigns.build_result == nil
+          assert errored_socket.assigns.build_error == "ビルドの実行中に予期しないエラーが発生しました。"
+        end)
+
+      assert log =~ "ビルド非同期タスクが異常終了"
+
+      # 4. 非実行中（:idle）に届いた {:exit, :boom} は既存状態を上書きしないこと
+      idle_socket = %{base_socket | assigns: %{base_socket.assigns | build_status: :idle}}
+
+      assert {:noreply, ^idle_socket} =
+               MosaIdeWeb.EditorLive.handle_async(:run_build, {:exit, :boom}, idle_socket)
+    end
+
+    test "ビルド成果物登録通知の遅延到着・異常終了時回収・正常完了後の保護が正しく動作すること" do
+      tmp_file =
+        Path.join(
+          System.tmp_dir!(),
+          "editor_live_pending_#{System.unique_integer([:positive, :monotonic])}.bin"
+        )
+
+      File.write!(tmp_file, "pending-binary-payload")
+      on_exit(fn -> File.rm(tmp_file) end)
+
+      assert {:ok, info1} =
+               BuildArtifactStore.put(tmp_file, %{output_name: "app1"}, owner: self())
+
+      assert {:ok, info2} =
+               BuildArtifactStore.put(tmp_file, %{output_name: "app2"}, owner: self())
+
+      assert {:ok, info3} =
+               BuildArtifactStore.put(tmp_file, %{output_name: "app3"}, owner: self())
+
+      running_socket = %Phoenix.LiveView.Socket{
+        assigns: %{
+          __changed__: %{},
+          build_run_seq: 7,
+          build_status: :running,
+          build_result: nil,
+          build_error: nil,
+          pending_build_artifact_token: nil
+        }
+      }
+
+      # 1. 実行中かつ seq 一致で登録トークンが保持され、非同期異常終了時にストアから即時回収されること
+      assert {:noreply, tracked_socket} =
+               MosaIdeWeb.EditorLive.handle_info(
+                 {:build_artifact_registered, 7, info1.token},
+                 running_socket
+               )
+
+      assert tracked_socket.assigns.pending_build_artifact_token == info1.token
+      assert {:ok, _} = BuildArtifactStore.fetch(info1.token)
+
+      capture_log(fn ->
+        assert {:noreply, errored_socket} =
+                 MosaIdeWeb.EditorLive.handle_async(:run_build, {:exit, :boom}, tracked_socket)
+
+        assert errored_socket.assigns.pending_build_artifact_token == nil
+      end)
+
+      assert {:error, :not_found} = BuildArtifactStore.fetch(info1.token)
+
+      # 2. キャンセル等で seq が進んだ後に遅延到着した登録通知は即座に削除されること
+      cancelled_socket = %{
+        running_socket
+        | assigns: %{running_socket.assigns | build_run_seq: 8, build_status: :idle}
+      }
+
+      assert {:noreply, ^cancelled_socket} =
+               MosaIdeWeb.EditorLive.handle_info(
+                 {:build_artifact_registered, 7, info2.token},
+                 cancelled_socket
+               )
+
+      assert {:error, :not_found} = BuildArtifactStore.fetch(info2.token)
+
+      # 3. 正常完了が先に処理された後で同一 seq・同一トークンの通知が届いても有効成果物を誤削除しないこと
+      succeeded_socket = %{
+        running_socket
+        | assigns: %{
+            running_socket.assigns
+            | build_status: :succeeded,
+              build_result: %{status: :succeeded, artifact_token: info3.token}
+          }
+      }
+
+      assert {:noreply, ^succeeded_socket} =
+               MosaIdeWeb.EditorLive.handle_info(
+                 {:build_artifact_registered, 7, info3.token},
+                 succeeded_socket
+               )
+
+      assert {:ok, _} = BuildArtifactStore.fetch(info3.token)
+      assert :ok == BuildArtifactStore.delete(info3.token)
+    end
+  end
+
+  describe "ビルド連携（mosac）" do
+    @describetag :requires_mosac
+
+    test "日本語出力名でビルド成功・SHA-256表示・実行ファイルダウンロード・クリアが動作すること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      standalone_code = """
+      :- initialization(main, main).
+
+      main :-
+          X is 7 * 7,
+          write(X),
+          nl.
+      """
+
+      render_hook(view, "run_build", %{
+        "build" => %{
+          "code" => standalone_code,
+          "output_name" => "二乗アプリ",
+          "interactive" => "false",
+          "debug" => "false",
+          "verbose" => "false"
+        }
+      })
+
+      rendered = render_async(view, 30_000)
+      assert rendered =~ "ビルドが完了しました（二乗アプリ）。"
+      assert has_element?(view, "button#tab-build[aria-selected=\"true\"]")
+      assert has_element?(view, "#build-tab-badge", "成功")
+      assert has_element?(view, "#build-result-status-badge", "成功")
+      assert has_element?(view, "#build-result-summary[role=\"status\"]")
+      assert has_element?(view, "#build-artifact-card", "二乗アプリ")
+
+      stored_result = :sys.get_state(view.pid).socket.assigns.build_result
+      refute Map.has_key?(stored_result, :stderr)
+      refute Map.has_key?(stored_result, :raw_output)
+      refute Map.has_key?(stored_result, :path)
+      refute Map.has_key?(stored_result, :artifact_result)
+      refute Map.has_key?(stored_result, :artifact_expires_at_ms)
+
+      assert has_element?(view, "#build-artifact-sha256", stored_result.artifact_sha256)
+
+      assert has_element?(
+               view,
+               "a#download-artifact-link[download=\"二乗アプリ\"]",
+               "実行ファイルをダウンロード"
+             )
+
+      [download_href] =
+        rendered
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("a#download-artifact-link")
+        |> LazyHTML.attribute("href")
+
+      dl_conn = get(build_conn(), download_href)
+      assert dl_conn.status == 200
+      assert byte_size(dl_conn.resp_body) == stored_result.artifact_size
+      assert get_resp_header(dl_conn, "content-type") == ["application/octet-stream"]
+      assert get_resp_header(dl_conn, "x-artifact-sha256") == [stored_result.artifact_sha256]
+
+      encoded_name = URI.encode("二乗アプリ", &URI.char_unreserved?/1)
+      assert [disposition] = get_resp_header(dl_conn, "content-disposition")
+      assert String.starts_with?(disposition, "attachment;")
+      assert String.contains?(disposition, "filename*=utf-8''#{encoded_name}")
+
+      # クリアボタンで画面表示とストア上の成果物が両方削除されること
+      view |> element("#clear-build-button") |> render_click()
+      refute has_element?(view, "#build-result-container")
+      assert has_element?(view, "#build-empty-state")
+      assert {:error, :not_found} = BuildArtifactStore.fetch(stored_result.artifact_token)
+      assert get(build_conn(), download_href).status == 404
+    end
+
+    test "--interactive・--debug・--verbose オプション付きでビルドでき詳細ログが表示されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      render_hook(view, "run_build", %{
+        "build" => %{
+          "code" => "greet(hello).\n",
+          "output_name" => "interactive_cli",
+          "interactive" => "true",
+          "debug" => "true",
+          "verbose" => "true"
+        }
+      })
+
+      _rendered = render_async(view, 30_000)
+      assert has_element?(view, "#build-result-status-badge", "成功")
+      assert has_element?(view, "#build-artifact-card", "interactive_cli")
+      assert has_element?(view, "#build-stderr-section")
+      assert has_element?(view, "#build-stderr-body", "mosac:")
+      assert has_element?(view, "#build-option-interactive[checked]")
+      assert has_element?(view, "#build-option-debug[checked]")
+      assert has_element?(view, "#build-option-verbose[checked]")
+
+      view |> element("#clear-build-button") |> render_click()
+    end
+
+    test "構文エラーを含むコードのビルドでは失敗バッジと診断エラー一覧が表示されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      broken_code = """
+      :- initialization(main, main).
+      broken(a, b
+      """
+
+      render_hook(view, "run_build", %{
+        "build" => %{
+          "code" => broken_code,
+          "output_name" => "broken_app"
+        }
+      })
+
+      _rendered = render_async(view, 30_000)
+      assert has_element?(view, "#build-tab-badge", "失敗")
+      assert has_element?(view, "#build-result-status-badge", "失敗")
+      assert has_element?(view, "#build-diagnostic-list")
+      assert has_element?(view, "#build-diagnostic-entry-1")
+      refute has_element?(view, "#build-artifact-card")
+    end
+
+    test "LiveView 終了時に所有していたビルド成果物がストアから自動削除されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      render_hook(view, "run_build", %{
+        "build" => %{
+          "code" => ":- initialization(main, main).\nmain :- nl.\n",
+          "output_name" => "auto_cleanup_app"
+        }
+      })
+
+      rendered = render_async(view, 30_000)
+      assert has_element?(view, "#build-artifact-card")
+
+      token = :sys.get_state(view.pid).socket.assigns.build_result.artifact_token
+
+      [download_href] =
+        rendered
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("a#download-artifact-link")
+        |> LazyHTML.attribute("href")
+
+      assert {:ok, _} = BuildArtifactStore.fetch(token)
+
+      GenServer.stop(view.pid)
+
+      assert wait_until(fn ->
+               BuildArtifactStore.fetch(token) == {:error, :not_found}
+             end)
+
+      assert get(build_conn(), download_href).status == 404
+    end
+
+    test "ビルド実行中にキャンセルボタン表示・二重送信拒否・cancel_build 中断と再ビルドができること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      # 一度ビルドを成功させてから、次回ビルド開始・中断時に旧結果や旧成果物が残らないことを検証する
+      quick_code = ":- initialization(main, main).\nmain :- write(ok), nl.\n"
+
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => quick_code, "output_name" => "before_cancel_app"}
+      })
+
+      assert render_async(view, 30_000) =~ "ビルドが完了しました（before_cancel_app）。"
+      assert has_element?(view, "#build-result-container")
+      first_token = :sys.get_state(view.pid).socket.assigns.build_result.artifact_token
+      assert {:ok, _} = BuildArtifactStore.fetch(first_token)
+
+      slow_code = heavy_build_code("cancel_test")
+
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => slow_code, "output_name" => "slow_cancel_app"}
+      })
+
+      # ビルド開始直後に旧成果物が破棄され、実行中 UI とキャンセルボタンが表示されること
+      assert {:error, :not_found} = BuildArtifactStore.fetch(first_token)
+      refute has_element?(view, "#build-result-container")
+      assert has_element?(view, "#build-tab-badge", "ビルド中...")
+      assert has_element?(view, "#run-build-button[disabled][aria-busy=\"true\"]", "ビルド中...")
+      assert has_element?(view, "#build-panel[aria-busy=\"true\"]")
+      assert has_element?(view, "#build-running-indicator[role=\"status\"]")
+      assert has_element?(view, "#cancel-build-button")
+
+      # 実行中の二重送信は拒否され、実行中状態を維持すること
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => quick_code, "output_name" => "duplicate_app"}
+      })
+
+      assert has_element?(
+               view,
+               "#build-error-alert",
+               "現在ビルドを実行中です。完了を待つか「ビルド中断」を押してください。"
+             )
+
+      assert has_element?(view, "#run-build-button[disabled]")
+
+      # 「ビルド中断」クリックで即座に停止・復帰でき、前回の成果物カードも残らないこと
+      view |> element("#cancel-build-button") |> render_click()
+
+      refute has_element?(view, "#run-build-button[disabled]")
+      refute has_element?(view, "#cancel-build-button")
+      refute has_element?(view, "#build-result-container")
+      assert has_element?(view, "#build-error-alert", "ビルドの実行を中断しました。")
+
+      # 中断後に正常なビルドを再実行できること
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => quick_code, "output_name" => "after_cancel_app"}
+      })
+
+      assert render_async(view, 30_000) =~ "ビルドが完了しました（after_cancel_app）。"
+      assert has_element?(view, "#build-result-status-badge", "成功")
+      assert has_element?(view, "#build-artifact-card", "after_cancel_app")
+
+      view |> element("#clear-build-button") |> render_click()
+    end
+
+    test "ビルド成功後の入力エラーでは既存成果物を保持し、正常再ビルド開始時に旧トークンが即時削除されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+      quick_code = ":- initialization(main, main).\nmain :- write(1), nl.\n"
+
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => quick_code, "output_name" => "first_build_app"}
+      })
+
+      rendered1 = render_async(view, 30_000)
+      assert has_element?(view, "#build-artifact-card", "first_build_app")
+      token1 = :sys.get_state(view.pid).socket.assigns.build_result.artifact_token
+
+      [download_href1] =
+        rendered1
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("a#download-artifact-link")
+        |> LazyHTML.attribute("href")
+
+      assert {:ok, _} = BuildArtifactStore.fetch(token1)
+
+      # 送信前バリデーションエラー（出力名タイプミスやサイズ超過）では既存の成功済み成果物を破棄しないこと
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => quick_code, "output_name" => "bad.pl"}
+      })
+
+      assert has_element?(view, "#build-error-alert", "出力ファイル名（-o）が不正です。")
+      assert has_element?(view, "#build-tab-badge.badge-error", "エラー")
+      assert has_element?(view, "#build-result-status-badge", "成功")
+      assert has_element?(view, "#build-artifact-card", "first_build_app")
+      assert {:ok, _} = BuildArtifactStore.fetch(token1)
+      assert get(build_conn(), download_href1).status == 200
+
+      # 正常な再ビルドを開始した直後に旧トークンがストアから即時削除されること
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => quick_code, "output_name" => "second_build_app"}
+      })
+
+      assert {:error, :not_found} = BuildArtifactStore.fetch(token1)
+      assert get(build_conn(), download_href1).status == 404
+
+      rendered2 = render_async(view, 30_000)
+      assert has_element?(view, "#build-artifact-card", "second_build_app")
+      token2 = :sys.get_state(view.pid).socket.assigns.build_result.artifact_token
+      assert token2 != token1
+
+      [download_href2] =
+        rendered2
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("a#download-artifact-link")
+        |> LazyHTML.attribute("href")
+
+      assert get(build_conn(), download_href2).status == 200
+      view |> element("#clear-build-button") |> render_click()
+    end
+
+    @tag :requires_mosa
+    test "ビルド成功後の「停止 / リセット」では完了済みビルド結果と成果物が保持されダウンロード可能なこと", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+      quick_code = ":- initialization(main, main).\nmain :- write(keep), nl.\n"
+
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => quick_code, "output_name" => "preserved_app"}
+      })
+
+      rendered = render_async(view, 30_000)
+      assert has_element?(view, "#build-artifact-card", "preserved_app")
+      token = :sys.get_state(view.pid).socket.assigns.build_result.artifact_token
+
+      [download_href] =
+        rendered
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("a#download-artifact-link")
+        |> LazyHTML.attribute("href")
+
+      # ビルド成功後に送信前バリデーションエラーを重ねた状態でリセットしても、
+      # 残留エラーのみクリアされて完了済みビルド結果・成功バッジ・成果物が保持されること
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => quick_code, "output_name" => "main."}
+      })
+
+      assert has_element?(view, "#build-error-alert", "出力ファイル名（-o）が不正です。")
+      assert has_element?(view, "#build-tab-badge.badge-error", "エラー")
+
+      # 完了後のセッションリセットでも成果物と表示を維持し、残留バリデーションエラーはクリアすること
+      view |> element("#reset-session-button") |> render_click()
+
+      assert render(view) =~ "Mosa セッションをリセットしました。"
+      refute has_element?(view, "#build-error-alert")
+      refute has_element?(view, "#build-tab-badge.badge-error")
+      assert has_element?(view, "#build-tab-badge", "成功")
+      assert has_element?(view, "#build-result-container")
+      assert has_element?(view, "#build-artifact-card", "preserved_app")
+      assert {:ok, _} = BuildArtifactStore.fetch(token)
+      assert get(build_conn(), download_href).status == 200
+
+      view |> element("#clear-build-button") |> render_click()
+      assert {:error, :not_found} = BuildArtifactStore.fetch(token)
+    end
+
+    @tag :requires_mosa
+    test "ビルド実行中の「停止 / リセット」でビルド中断と Mosa セッション再起動が行われ再ビルドできること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => heavy_build_code("reset_running"), "output_name" => "reset_app"}
+      })
+
+      assert has_element?(view, "#run-build-button[disabled]")
+      assert has_element?(view, "#cancel-build-button")
+
+      view |> element("#reset-session-button") |> render_click()
+
+      refute has_element?(view, "#run-build-button[disabled]")
+      refute has_element?(view, "#cancel-build-button")
+      refute has_element?(view, "#build-tab-badge")
+      refute has_element?(view, "#build-result-container")
+      assert render(view) =~ "実行を中断し、Mosa セッションをリセットしました。"
+
+      # リセット後に正常なビルドを再実行できること
+      render_hook(view, "run_build", %{
+        "build" => %{
+          "code" => ":- initialization(main, main).\nmain :- nl.\n",
+          "output_name" => "after_reset_app"
+        }
+      })
+
+      assert render_async(view, 30_000) =~ "ビルドが完了しました（after_reset_app）。"
+      assert has_element?(view, "#build-result-status-badge", "成功")
+
+      view |> element("#clear-build-button") |> render_click()
+    end
+
+    test "ビルド実行中に LiveView が :normal 終了した場合、mosac 子孫プロセスと一時作業ディレクトリが確実に停止・削除されること",
+         %{conn: conn} do
+      unique = :crypto.strong_rand_bytes(8) |> Base.url_encode64(padding: false)
+      marker = "mosa_live_build_marker_#{unique}"
+      slow_code = heavy_build_code(marker)
+
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      render_hook(view, "run_build", %{
+        "build" => %{"code" => slow_code, "output_name" => "normal_stop_app"}
+      })
+
+      assert has_element?(view, "#build-running-indicator[role=\"status\"]")
+
+      # 一意マーカー入りの main.pl が一時作業ディレクトリへ書き出され、mosac が起動したことを確認する
+      assert wait_until(fn -> is_binary(find_build_work_dir_by_marker(marker)) end)
+      work_dir = find_build_work_dir_by_marker(marker)
+      assert is_binary(work_dir) and File.dir?(work_dir)
+
+      assert wait_until(fn -> is_integer(find_os_pid_for_work_dir(work_dir)) end)
+      mosac_os_pid = find_os_pid_for_work_dir(work_dir)
+      assert is_integer(mosac_os_pid)
+      assert os_process_alive?(mosac_os_pid)
+
+      tracked_pids = [mosac_os_pid | find_descendant_os_pids(mosac_os_pid)] |> Enum.uniq()
+
+      GenServer.stop(view.pid, :normal)
+
+      assert wait_until(fn ->
+               Enum.all?(tracked_pids, &(not os_process_alive?(&1)))
+             end)
+
+      assert wait_until(fn -> not File.exists?(work_dir) end)
+    end
+  end
+
   defp extract_editor_ids(html) do
     doc = LazyHTML.from_fragment(html)
 
@@ -1852,6 +2583,92 @@ defmodule MosaIdeWeb.EditorLiveTest do
 
         status == 0
     end
+  end
+
+  defp heavy_build_code(marker) do
+    # C++ 生成およびコンパイルに数秒かかり、実行中状態とプロセス回収を安定して観測できるコードを生成する
+    clauses =
+      Enum.map_join(1..200, "\n", fn i ->
+        "step_#{i}(X, Y) :- Y is X + #{i}."
+      end)
+
+    calls =
+      Enum.map_join(1..200, ",\n    ", fn i ->
+        "step_#{i}(V#{i - 1}, V#{i})"
+      end)
+
+    """
+    % #{marker}
+    :- initialization(main, main).
+
+    #{clauses}
+
+    main :-
+        V0 = 0,
+        #{calls},
+        write(V200),
+        nl.
+    """
+  end
+
+  defp find_build_work_dir_by_marker(marker) do
+    Path.join([System.tmp_dir!(), "mosa_ide_build_*", "main.pl"])
+    |> Path.wildcard()
+    |> Enum.find_value(fn main_pl ->
+      case File.read(main_pl) do
+        {:ok, content} ->
+          if String.contains?(content, marker), do: Path.dirname(main_pl), else: nil
+
+        {:error, _reason} ->
+          nil
+      end
+    end)
+  end
+
+  defp find_descendant_os_pids(root_pid) when is_integer(root_pid) do
+    case System.find_executable("ps") do
+      nil ->
+        []
+
+      ps_bin ->
+        {output, status} = System.cmd(ps_bin, ["-e", "-o", "pid=,ppid="], stderr_to_stdout: true)
+
+        if status == 0 do
+          children_by_parent =
+            output
+            |> String.split("\n", trim: true)
+            |> Enum.reduce(%{}, fn line, acc ->
+              case String.split(line) do
+                [pid_str, ppid_str] ->
+                  with {pid, ""} <- Integer.parse(pid_str),
+                       {ppid, ""} <- Integer.parse(ppid_str) do
+                    Map.update(acc, ppid, [pid], &[pid | &1])
+                  else
+                    _ -> acc
+                  end
+
+                _ ->
+                  acc
+              end
+            end)
+
+          collect_descendant_pids([root_pid], children_by_parent, MapSet.new(), [])
+        else
+          []
+        end
+    end
+  end
+
+  defp collect_descendant_pids([], _children_by_parent, _visited, acc), do: acc
+
+  defp collect_descendant_pids([pid | rest], children_by_parent, visited, acc) do
+    children =
+      children_by_parent
+      |> Map.get(pid, [])
+      |> Enum.reject(&MapSet.member?(visited, &1))
+
+    new_visited = Enum.reduce(children, visited, &MapSet.put(&2, &1))
+    collect_descendant_pids(children ++ rest, children_by_parent, new_visited, children ++ acc)
   end
 
   defp wait_until(fun, retries \\ 250)

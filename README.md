@@ -13,13 +13,15 @@ A **local-only Web IDE** built with Phoenix and LiveView for [Mosa Prolog](https
 - **Asynchronous Execution & Real-Time Output**: Loads (`consult`) editor code and executes Prolog queries asynchronously with full UTF-8 support (including Japanese atoms and predicates).
 - **Integrated Test Runner (`mosatest`)**: Runs `test/3` suites in an isolated temporary directory via `MosaIde.TestRunner` with `stdout`/`stderr` separation, timeout / cancellation / tab-disconnect `SIGKILL` cleanup, and a **Test Results** tab displaying pass/fail summaries, failure details, and standard output / standard error.
 - **Interactive Debugger Visualization**: Runs step-by-step tracing on an on-demand `mosa` process via `MosaIde.DebugSession` and `MosaIde.TraceParser`. The **Debugger** tab visualizes depth-indented `Call` / `Exit` / `Redo` / `Fail` / `Exception` trace entries (both Japanese and English locales), goal stacks (`g`), step controls (`c`/`s`/`l`/`r`/`f`/`g`/`w`/`n`/`a`), and choice-point controls (`;`/Enter).
-- **Safe Interrupt & Recovery**: Provides a **Stop / Reset** button that immediately terminates infinite loops (`SIGKILL`) and restarts a clean `mosa` process, with automatic cleanup of OS processes and temporary directories when tabs close.
+- **Native Build Integration (`mosac`)**: Compiles editor Prolog code into a native executable inside an isolated temporary directory via `MosaIde.Builder`, `MosaIde.BuildArtifactStore`, and `MosaIdeWeb.BuildArtifactController`. The **Build** tab lets you configure the output filename (`-o`, including Japanese names) and build flags (`--interactive`, `--debug`, `--verbose`), displays the artifact SHA-256 digest with an opaque-token download link on success, and shows structured diagnostics and `stdout`/`stderr` on failure.
+- **Safe Interrupt & Recovery**: Provides a **Stop / Reset** button that immediately terminates infinite loops (`SIGKILL`) and restarts a clean `mosa` process, with automatic cleanup of OS processes (including `mosac` compiler process trees), temporary directories, and stored build artifacts on cancellation or tab close.
 
 ## Requirements
 
 - **Elixir**: 1.18 or later (Erlang/OTP 27 or later)
 - **Phoenix**: 1.8 or later
-- **Mosa Prolog**: `0.5.x` (local `mosa` and `mosatest` executables)
+- **Mosa Prolog**: `0.5.x` (local `mosa`, `mosatest`, and `mosac` executables)
+- **C++20 Compiler (Required) & CMake (Optional)**: Native builds via `mosac` require a local C++20 compiler (such as `clang++` or `g++`). CMake is optional — `mosac` uses it automatically when available and falls back to invoking the compiler directly when absent (or when `MOSA_NO_CMAKE=1` is set); CMake is only required with `--runtime-source`
 
 ## Configuring the Mosa Binary Paths
 
@@ -60,8 +62,8 @@ Open http://localhost:4000/editor (or http://localhost:4000) in your browser.
 
 This application is designed **exclusively for personal, local development use**:
 
-- **Local File Access**: Both `mosa` and `mosatest` run with the OS privileges of the user who starts the server and support Prolog file I/O predicates (such as `open/3`).
-- **No Authentication or Session Limit**: There is no user authentication or global concurrency cap. Each open editor tab spawns one `mosa` process for normal execution and, when the debugger is used, spawns one additional `mosa` process on demand (up to 2 `mosa` processes per tab, each with a default 256 MiB heap limit). Note that `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, so `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with a `ulimit -f` file-size cap that also bounds files written via `open/3` during tests), and `SIGKILL` termination.
+- **Local File Access**: `mosa`, `mosatest`, and `mosac` (including the C++ compiler toolchain invoked during builds) run with the OS privileges of the user who starts the server, and `mosa` / `mosatest` support Prolog file I/O predicates (such as `open/3`).
+- **No Authentication or Session Limit & Resource Guards**: There is no user authentication or global concurrency cap. Each open editor tab spawns one `mosa` process for normal execution and, when the debugger is used, spawns one additional `mosa` process on demand (up to 2 `mosa` processes per tab, each with a default 256 MiB heap limit). Because `mosatest` does not support `--heap-max` or `MOSA_HEAP_MAX`, `MosaIde.TestRunner` protects test runs using execution timeouts, output byte limits (paired with a `ulimit -f` file-size cap that also bounds files written via `open/3` during tests), and `SIGKILL` termination. For native builds, `MosaIde.Builder` enforces an isolated `0o700` temporary workspace, a default 60s timeout, a 1 MiB log limit, a 64 MiB artifact size limit, and batched `SIGKILL` termination of descendant compiler process trees; generated binaries are stored by `MosaIde.BuildArtifactStore` under randomized `0o600` filenames behind 256-bit opaque tokens (default 10-minute TTL / auto-deleted on owner tab exit; capped at 32 entries total, 3 per owner, 256 MiB total) and served via `GET /builds/:token/download` with `application/octet-stream`, `attachment`, and `nosniff`.
 - **Loopback-Only Binding & Origin Check**: Both `dev` (`config/dev.exs`) and `prod` (`config/runtime.exs`) bind strictly to the loopback interface (`127.0.0.1`) and restrict WebSocket origins to `localhost` / `127.0.0.1`. Do not expose this server directly to untrusted networks.
 
 For details and vulnerability reporting instructions, see [SECURITY.md](SECURITY.md).
@@ -74,7 +76,7 @@ Run the full test suite (including live `mosa` integration tests):
 MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix test
 ```
 
-When `mosa` or `mosatest` is not available via the configured environment variables or `PATH` (such as in CI environments), integration tests tagged with `:requires_mosa` or `:requires_mosatest` are individually skipped automatically and all standalone unit/LiveView tests still run:
+When `mosa`, `mosatest`, or `mosac` is not available via the configured environment variables or `PATH` (such as in CI environments) — or when `mosac toolchain` reports that the C++20 native build toolchain is unavailable — integration tests tagged with `:requires_mosa`, `:requires_mosatest`, or `:requires_mosac` are individually skipped automatically and all standalone unit/LiveView tests still run:
 
 ```sh
 mix test
@@ -90,18 +92,23 @@ mix format --check-formatted
 ## Architecture
 
 ```text
-[Browser] Monaco Editor + Query / Debug / Test Forms (LiveView + Colocated JS Hooks)
-    ↕ WebSocket (execute / debug / test / reset events only; editing stays client-side)
-[Phoenix LiveView] MosaIdeWeb.EditorLive (UI state, Output / Test Results / Debugger tabs)
+[Browser] Monaco Editor + Query / Debug / Test / Build Forms (LiveView + Colocated JS Hooks)
+    ↕ WebSocket (execute / debug / test / build / reset events only; editing stays client-side)
+    ↕ HTTP GET /builds/:token/download (application/octet-stream + attachment + nosniff)
+[Phoenix LiveView / Controller] MosaIdeWeb.EditorLive & BuildArtifactController
     ├──▶ [MosaIde.Session (GenServer)] consult / query, sentinel framing, SIGKILL recovery
     │        ↕ Elixir Port + MosaIde.QueryNormalizer / MosaIde.ProcessHelper
     │    [Local Binary] mosa (0.5.x persistent REPL)
     ├──▶ [MosaIde.DebugSession (GenServer)] on-demand startup, step controls, choice-point & resync
     │        ↕ Elixir Port + MosaIde.TraceParser / MosaIde.QueryNormalizer / MosaIde.ProcessHelper
     │    [Local Binary] mosa (0.5.x interactive debugger)
-    └──▶ [MosaIde.TestRunner] isolated temp work_dir, stdout/stderr split, timeout & SIGKILL
-             ↕ Elixir Port (via POSIX sh) + MosaIde.ProcessHelper
-         [Local Binary] mosatest (0.5.x test runner)
+    ├──▶ [MosaIde.TestRunner] isolated temp work_dir, stdout/stderr split, timeout & SIGKILL
+    │        ↕ Elixir Port (via POSIX sh) + MosaIde.ProcessHelper
+    │    [Local Binary] mosatest (0.5.x test runner)
+    ├──▶ [MosaIde.Builder] isolated temp work_dir, output name validation, batched tree SIGKILL
+    │        ↕ Elixir Port (via POSIX sh) + MosaIde.ProcessHelper
+    │    [Local Binary] mosac (0.5.x native compiler + C++20 toolchain)
+    └──▶ [MosaIde.BuildArtifactStore (GenServer)] 256-bit tokens, 0o700/0o600 temp storage, TTL & owner cleanup
 ```
 
 ## Documentation & Community

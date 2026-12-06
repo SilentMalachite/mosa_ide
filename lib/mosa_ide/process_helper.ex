@@ -1,8 +1,8 @@
 defmodule MosaIde.ProcessHelper do
   @moduledoc """
-  `MosaIde.Session`・`MosaIde.DebugSession`・`MosaIde.TestRunner`・`MosaIde.TraceParser` などの
-  外部 Mosa ツール実行／解析モジュール間で共通利用する Port 制御・入力検証・
-  一時作業ディレクトリ生成・起動検証ヘルパーです。
+  `MosaIde.Session`・`MosaIde.DebugSession`・`MosaIde.TestRunner`・`MosaIde.TraceParser`・
+  `MosaIde.Builder`・`MosaIde.BuildArtifactStore` などの外部 Mosa ツール実行／解析／保管モジュール間で
+  共通利用する Port 制御・入力検証・一時作業ディレクトリ生成・起動検証・ハッシュ算出ヘルパーです。
 
   本モジュールはアプリケーション内部利用専用であり、外部向けの公開 API ではありません。
   """
@@ -14,7 +14,16 @@ defmodule MosaIde.ProcessHelper do
   @supported_version_regex ~r/^mosa 0\.5\.\d+/
   @max_version_output_bytes 4_096
   @max_prompt_output_bytes 4_096
+  @stderr_poll_interval_ms 50
+  @sha256_chunk_bytes 65_536
   @initial_prompt "?- "
+
+  @type watcher :: %{
+          caller_pid: pid(),
+          caller_ref: reference(),
+          owner_pid: pid() | nil,
+          owner_ref: reference() | nil
+        }
 
   @doc """
   バージョン出力文字列が対応する Mosa バージョン（`mosa 0.5.x`）かを判定します。
@@ -35,8 +44,14 @@ defmodule MosaIde.ProcessHelper do
 
     case File.mkdir(dir) do
       :ok ->
-        _ = File.chmod(dir, 0o700)
-        {:ok, dir}
+        case File.chmod(dir, 0o700) do
+          :ok ->
+            {:ok, dir}
+
+          {:error, reason} ->
+            _ = File.rmdir(dir)
+            {:error, {:work_dir_error, reason}}
+        end
 
       {:error, reason} ->
         {:error, {:work_dir_error, reason}}
@@ -76,6 +91,56 @@ defmodule MosaIde.ProcessHelper do
   end
 
   def validate_lang(_invalid), do: {:error, :invalid_options}
+
+  @doc """
+  パストラバーサル・オプション誤認・ログ行汚染を防ぐため、
+  制御文字や先頭ハイフンを含まない `.pl` 拡張子の単純ファイル名のみ許可します。
+  """
+  @spec validate_pl_filename(term()) :: {:ok, String.t()} | {:error, :invalid_options}
+  def validate_pl_filename(name) when is_binary(name) do
+    if String.valid?(name) and
+         name != "" and
+         not String.starts_with?(name, "-") and
+         not Regex.match?(~r/[\x00-\x1F\x7F]/, name) and
+         not String.contains?(name, ["/", "\\"]) and
+         Path.basename(name) == name and
+         String.ends_with?(name, ".pl") and
+         name not in [".pl", "..pl"] do
+      {:ok, name}
+    else
+      {:error, :invalid_options}
+    end
+  end
+
+  def validate_pl_filename(_invalid), do: {:error, :invalid_options}
+
+  @doc """
+  Prolog ソースコードを指定パスへ書き込み、失敗時は `{:error, {:write_failed, reason}}` へ正規化します。
+  """
+  @spec write_source_file(String.t(), binary()) :: :ok | {:error, {:write_failed, File.posix()}}
+  def write_source_file(path, source_code) when is_binary(path) and is_binary(source_code) do
+    case File.write(path, source_code) do
+      :ok -> :ok
+      {:error, reason} -> {:error, {:write_failed, reason}}
+    end
+  end
+
+  @doc """
+  指定ファイルをチャンク単位でストリーミング読み込みし、小文字 16 進の SHA-256 ダイジェストを返します。
+  """
+  @spec compute_file_sha256(String.t()) ::
+          {:ok, String.t()} | {:error, {:read_artifact_failed, File.posix()}}
+  def compute_file_sha256(path) when is_binary(path) do
+    hash =
+      path
+      |> File.stream!(@sha256_chunk_bytes)
+      |> Enum.reduce(:crypto.hash_init(:sha256), &:crypto.hash_update(&2, &1))
+      |> :crypto.hash_final()
+
+    {:ok, Base.encode16(hash, case: :lower)}
+  rescue
+    e in File.Error -> {:error, {:read_artifact_failed, e.reason}}
+  end
 
   @doc """
   キーワードリストから正の整数オプションを取得・検証します。
@@ -118,14 +183,24 @@ defmodule MosaIde.ProcessHelper do
   def force_stop_port(port, os_pid) do
     if is_port(port) and Port.info(port) != nil do
       if is_integer(os_pid) do
-        case System.find_executable("kill") do
-          nil ->
-            :ok
+        kill_pids([os_pid])
+      end
 
-          kill_bin ->
-            System.cmd(kill_bin, ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
-            :ok
-        end
+      safe_close_port(port)
+    end
+
+    :ok
+  end
+
+  @doc """
+  BEAM 管理下で生存中のポートに対し、`ps` で対象 `os_pid` 配下の子孫プロセスのみを抽出した上で
+  単一 `kill -9` 呼び出しにより一括停止し、ポートを安全に閉じます。
+  """
+  @spec force_stop_port_tree(port() | nil, non_neg_integer() | nil) :: :ok
+  def force_stop_port_tree(port, os_pid) do
+    if is_port(port) and Port.info(port) != nil do
+      if is_integer(os_pid) do
+        kill_process_tree(os_pid)
       end
 
       safe_close_port(port)
@@ -163,6 +238,265 @@ defmodule MosaIde.ProcessHelper do
       |> Enum.map_join(fn chunk ->
         if String.valid?(chunk), do: chunk, else: "\uFFFD"
       end)
+    end
+  end
+
+  @doc """
+  非 UTF-8 バイト列を置換文字（`U+FFFD`）へ正規化した上で、改行コードを `\\n` へ統一します。
+  """
+  @spec normalize_newlines(binary()) :: String.t()
+  def normalize_newlines(binary) when is_binary(binary) do
+    binary
+    |> sanitize_utf8()
+    |> String.replace("\r\n", "\n")
+    |> String.replace("\r", "\n")
+  end
+
+  @doc """
+  標準出力と標準エラー出力を結合して生出力文字列を生成します。
+  """
+  @spec combine_raw_output(String.t(), String.t()) :: String.t()
+  def combine_raw_output("", ""), do: ""
+  def combine_raw_output(stdout, ""), do: stdout
+  def combine_raw_output("", stderr), do: stderr
+  def combine_raw_output(stdout, stderr), do: stdout <> "\n" <> stderr
+
+  @doc """
+  文字列を改行で分割します。空文字列の場合は空リストを返します。
+  """
+  @spec split_lines(String.t()) :: [String.t()]
+  def split_lines(""), do: []
+  def split_lines(text) when is_binary(text), do: String.split(text, "\n")
+
+  @doc """
+  `filename`（および必要に応じ `file_path`）から `<prefix>(:<line>(:<col>))?: <msg>` 形式の
+  診断行抽出用正規表現リストを生成します。
+  """
+  @spec build_diagnostic_regexes(String.t(), String.t() | nil) :: [Regex.t()]
+  def build_diagnostic_regexes(filename, file_path) when is_binary(filename) do
+    prefixes =
+      if is_binary(file_path) and file_path != "" and file_path != filename do
+        [filename, file_path]
+      else
+        [filename]
+      end
+
+    Enum.map(prefixes, fn prefix ->
+      Regex.compile!("^" <> Regex.escape(prefix) <> "(?::(\\d+(?::\\d+)?))?:\\s*(.*)$")
+    end)
+  end
+
+  @doc """
+  診断行抽出用正規表現リストを用いて 1 行を照合し、`{:ok, detail}` または `:nomatch` を返します。
+  """
+  @spec match_diagnostic_line(String.t(), [Regex.t()]) :: {:ok, String.t()} | :nomatch
+  def match_diagnostic_line(line, regexes) when is_binary(line) and is_list(regexes) do
+    result =
+      Enum.find_value(regexes, fn regex ->
+        case Regex.run(regex, line) do
+          [_full, "", message] ->
+            trimmed_msg = String.trim(message)
+            if trimmed_msg == "", do: nil, else: {:ok, trimmed_msg}
+
+          [_full, location, message] ->
+            trimmed_msg = String.trim(message)
+
+            detail =
+              if trimmed_msg == "", do: location, else: "#{location}: #{trimmed_msg}"
+
+            {:ok, detail}
+
+          nil ->
+            nil
+        end
+      end)
+
+    result || :nomatch
+  end
+
+  @doc """
+  診断行に一致しなかった標準エラー行リストを表示用に整形します。
+  """
+  @spec format_unmatched_stderr([String.t()]) :: String.t()
+  def format_unmatched_stderr(lines) when is_list(lines) do
+    joined = Enum.join(lines, "\n")
+
+    if String.trim(joined) == "" do
+      ""
+    else
+      joined
+      |> String.trim_leading("\n")
+      |> String.trim_trailing("\n")
+    end
+  end
+
+  @doc """
+  呼び出し元や `:owner` の終了・中断時に子プロセスと一時ディレクトリを確実に回収するため、
+  非リンクの監視付きワーカープロセス上で専用一時ディレクトリを用意して `fun.(work_dir, watcher)` を実行します。
+  """
+  @spec run_in_isolated_worker(keyword(), (String.t(), watcher() -> term())) :: term()
+  def run_in_isolated_worker(opts, fun) when is_list(opts) and is_function(fun, 2) do
+    owner = Keyword.get(opts, :owner)
+    temp_prefix = Keyword.fetch!(opts, :temp_prefix)
+    crash_tag = Keyword.fetch!(opts, :crash_tag)
+
+    caller_pid = self()
+    run_ref = make_ref()
+
+    {worker_pid, worker_ref} =
+      spawn_monitor(fn ->
+        execute_in_isolated_worker(caller_pid, run_ref, owner, temp_prefix, fun)
+      end)
+
+    receive do
+      {^run_ref, reply} ->
+        Process.demonitor(worker_ref, [:flush])
+        reply
+
+      {:DOWN, ^worker_ref, :process, ^worker_pid, reason} ->
+        {:error, {crash_tag, reason}}
+    end
+  end
+
+  @doc """
+  隔離ワーカーが監視中の呼び出し元プロセスおよび `:owner` プロセスの生存を確認します。
+  いずれかが終了済みの場合は `{:error, :cancelled}` を返します。
+  """
+  @spec check_watched_alive(watcher()) :: :ok | {:error, :cancelled}
+  def check_watched_alive(%{
+        caller_pid: caller_pid,
+        caller_ref: caller_ref,
+        owner_pid: owner_pid,
+        owner_ref: owner_ref
+      }) do
+    receive do
+      {:DOWN, ref, :process, _pid, _reason}
+      when ref == caller_ref or (is_reference(owner_ref) and ref == owner_ref) ->
+        {:error, :cancelled}
+    after
+      0 ->
+        caller_ok? = Process.alive?(caller_pid)
+        owner_ok? = is_nil(owner_pid) or Process.alive?(owner_pid)
+        if caller_ok? and owner_ok?, do: :ok, else: {:error, :cancelled}
+    end
+  end
+
+  @doc """
+  一時作業ディレクトリ内で外部ツール（`mosatest` / `mosac` 等）の `--version` を検証し、
+  対応バージョン（`mosa 0.5.x`）であることを確認します。
+  """
+  @spec verify_tool_version(String.t(), String.t(), pos_integer(), watcher(), keyword()) ::
+          :ok | {:error, term()}
+  def verify_tool_version(bin_path, work_dir, version_timeout, watcher, opts \\ [])
+      when is_binary(bin_path) and is_binary(work_dir) and is_integer(version_timeout) and
+             version_timeout > 0 and is_list(opts) do
+    deadline = System.monotonic_time(:millisecond) + version_timeout
+    kill_tree? = Keyword.get(opts, :kill_tree, false)
+
+    port_opts = [
+      :binary,
+      :exit_status,
+      :stderr_to_stdout,
+      cd: String.to_charlist(work_dir),
+      args: ["--version"]
+    ]
+
+    with {:ok, port} <- safe_open_port(bin_path, port_opts) do
+      os_pid = fetch_os_pid(port)
+
+      case collect_port_output(port, os_pid, deadline, @max_version_output_bytes, watcher,
+             timeout_reason: :version_check_timeout,
+             stderr_path: nil,
+             kill_tree: kill_tree?
+           ) do
+        {:ok, 0, buffer} ->
+          trimmed = buffer |> sanitize_utf8() |> String.trim()
+
+          if supported_version?(trimmed) do
+            :ok
+          else
+            {:error, {:unsupported_version, trimmed}}
+          end
+
+        {:ok, status, buffer} ->
+          {:error, {:unsupported_version, {status, buffer |> sanitize_utf8() |> String.trim()}}}
+
+        {:error, :output_overflow} ->
+          {:error, {:unsupported_version, :output_too_large}}
+
+        {:error, _reason} = error ->
+          error
+      end
+    end
+  end
+
+  @doc """
+  監視対象プロセス・出力サイズ上限（`stderr` 一時ファイル含む）・デッドラインを同時に監視しながら、
+  ポートの標準出力と終了ステータスを収集します。
+  """
+  @spec collect_port_output(
+          port(),
+          non_neg_integer() | nil,
+          integer(),
+          pos_integer(),
+          watcher(),
+          keyword()
+        ) :: {:ok, non_neg_integer(), binary()} | {:error, term()}
+  def collect_port_output(port, os_pid, deadline, max_bytes, watcher, opts \\ [])
+      when is_port(port) and is_integer(deadline) and is_integer(max_bytes) and max_bytes > 0 and
+             is_list(opts) do
+    timeout_reason = Keyword.get(opts, :timeout_reason, :timeout)
+    stderr_path = Keyword.get(opts, :stderr_path)
+    kill_tree? = Keyword.get(opts, :kill_tree, false)
+
+    do_collect_port_output(
+      port,
+      os_pid,
+      "",
+      deadline,
+      max_bytes,
+      watcher.caller_ref,
+      watcher.owner_ref,
+      timeout_reason,
+      stderr_path,
+      kill_tree?
+    )
+  end
+
+  @doc """
+  指定ファイルを上限バイト数（`max_bytes`）以内で読み込みます。
+  ファイルが存在しない場合は空文字列、上限超過時は `{:error, :output_overflow}` を返します。
+  """
+  @spec read_bounded_file(String.t(), integer()) ::
+          {:ok, binary()} | {:error, :output_overflow | {:read_stderr_failed, File.posix()}}
+  def read_bounded_file(_path, max_bytes) when max_bytes < 0, do: {:error, :output_overflow}
+
+  def read_bounded_file(path, max_bytes) when is_binary(path) and is_integer(max_bytes) do
+    case :file.open(path, [:read, :raw, :binary]) do
+      {:ok, io} ->
+        try do
+          case :file.read(io, max_bytes + 1) do
+            {:ok, content} when byte_size(content) > max_bytes ->
+              {:error, :output_overflow}
+
+            {:ok, content} ->
+              {:ok, content}
+
+            :eof ->
+              {:ok, ""}
+
+            {:error, reason} ->
+              {:error, {:read_stderr_failed, reason}}
+          end
+        after
+          :file.close(io)
+        end
+
+      {:error, :enoent} ->
+        {:ok, ""}
+
+      {:error, reason} ->
+        {:error, {:read_stderr_failed, reason}}
     end
   end
 
@@ -358,6 +692,224 @@ defmodule MosaIde.ProcessHelper do
       :exit, reason ->
         maybe_log_unexpected_exit(module_label, request, reason)
         fallback
+    end
+  end
+
+  defp execute_in_isolated_worker(caller_pid, run_ref, owner, temp_prefix, fun) do
+    caller_ref = Process.monitor(caller_pid)
+
+    {owner_pid, owner_ref} =
+      if is_pid(owner) and owner != caller_pid do
+        {owner, Process.monitor(owner)}
+      else
+        {nil, nil}
+      end
+
+    watcher = %{
+      caller_pid: caller_pid,
+      caller_ref: caller_ref,
+      owner_pid: owner_pid,
+      owner_ref: owner_ref
+    }
+
+    reply =
+      with :ok <- check_watched_alive(watcher),
+           {:ok, work_dir} <- create_temp_dir(temp_prefix) do
+        try do
+          fun.(work_dir, watcher)
+        after
+          File.rm_rf(work_dir)
+        end
+      end
+
+    Process.demonitor(caller_ref, [:flush])
+    if is_reference(owner_ref), do: Process.demonitor(owner_ref, [:flush])
+    send(caller_pid, {run_ref, reply})
+  end
+
+  defp do_collect_port_output(
+         port,
+         os_pid,
+         buffer,
+         deadline,
+         max_bytes,
+         caller_ref,
+         owner_ref,
+         timeout_reason,
+         stderr_path,
+         kill_tree?
+       ) do
+    # 大量の出力チャンクが滞留していても呼び出し元や :owner の停止を優先検知して即座に中断する
+    receive do
+      {:DOWN, ref, :process, _pid, _reason}
+      when ref == caller_ref or (is_reference(owner_ref) and ref == owner_ref) ->
+        stop_port_by_strategy(port, os_pid, kill_tree?)
+        {:error, :cancelled}
+    after
+      0 ->
+        if stderr_exceeded?(stderr_path, byte_size(buffer), max_bytes) do
+          stop_port_by_strategy(port, os_pid, kill_tree?)
+          {:error, :output_overflow}
+        else
+          remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+          wait_ms =
+            if is_binary(stderr_path) do
+              min(remaining, @stderr_poll_interval_ms)
+            else
+              remaining
+            end
+
+          receive do
+            {:DOWN, ref, :process, _pid, _reason}
+            when ref == caller_ref or (is_reference(owner_ref) and ref == owner_ref) ->
+              stop_port_by_strategy(port, os_pid, kill_tree?)
+              {:error, :cancelled}
+
+            {^port, {:data, chunk}} ->
+              new_buffer = buffer <> chunk
+
+              if byte_size(new_buffer) > max_bytes do
+                stop_port_by_strategy(port, os_pid, kill_tree?)
+                {:error, :output_overflow}
+              else
+                do_collect_port_output(
+                  port,
+                  os_pid,
+                  new_buffer,
+                  deadline,
+                  max_bytes,
+                  caller_ref,
+                  owner_ref,
+                  timeout_reason,
+                  stderr_path,
+                  kill_tree?
+                )
+              end
+
+            {^port, {:exit_status, status}} ->
+              safe_close_port(port)
+              {:ok, status, buffer}
+          after
+            wait_ms ->
+              cond do
+                stderr_exceeded?(stderr_path, byte_size(buffer), max_bytes) ->
+                  stop_port_by_strategy(port, os_pid, kill_tree?)
+                  {:error, :output_overflow}
+
+                System.monotonic_time(:millisecond) >= deadline ->
+                  stop_port_by_strategy(port, os_pid, kill_tree?)
+                  {:error, timeout_reason}
+
+                true ->
+                  do_collect_port_output(
+                    port,
+                    os_pid,
+                    buffer,
+                    deadline,
+                    max_bytes,
+                    caller_ref,
+                    owner_ref,
+                    timeout_reason,
+                    stderr_path,
+                    kill_tree?
+                  )
+              end
+          end
+        end
+    end
+  end
+
+  defp stop_port_by_strategy(port, os_pid, true), do: force_stop_port_tree(port, os_pid)
+  defp stop_port_by_strategy(port, os_pid, false), do: force_stop_port(port, os_pid)
+
+  defp stderr_exceeded?(nil, _stdout_bytes, _max_bytes), do: false
+
+  defp stderr_exceeded?(stderr_path, stdout_bytes, max_bytes) when is_binary(stderr_path) do
+    case File.stat(stderr_path) do
+      {:ok, %File.Stat{size: size}} -> stdout_bytes + size > max_bytes
+      {:error, _reason} -> false
+    end
+  end
+
+  # 対象 os_pid 配下の子孫 PID を親→子（pre-order）順で抽出し、単一 kill -9 呼び出しで一括停止する
+  # （親を先に停止することで、子停止中に新たな子プロセスが fork される余地を絶つ）
+  defp kill_process_tree(os_pid) do
+    case collect_descendant_pids(os_pid) do
+      {:ok, descendant_pids} ->
+        kill_pids([os_pid | descendant_pids])
+
+      :error ->
+        kill_pids([os_pid])
+    end
+  end
+
+  defp collect_descendant_pids(root_pid) do
+    case System.find_executable("ps") do
+      nil ->
+        :error
+
+      ps_bin ->
+        case System.cmd(ps_bin, ["-e", "-o", "pid=,ppid="], stderr_to_stdout: true) do
+          {output, 0} ->
+            children_map = build_children_map(output)
+
+            {descendants, _visited} =
+              collect_preorder(root_pid, children_map, MapSet.new([root_pid]))
+
+            {:ok, descendants}
+
+          _other ->
+            :error
+        end
+    end
+  end
+
+  defp build_children_map(ps_output) do
+    ps_output
+    |> String.split("\n", trim: true)
+    |> Enum.reduce(%{}, fn line, acc ->
+      case String.split(line) do
+        [pid_str, ppid_str] ->
+          with {pid, ""} <- Integer.parse(pid_str),
+               {ppid, ""} <- Integer.parse(ppid_str) do
+            Map.update(acc, ppid, [pid], &[pid | &1])
+          else
+            _ -> acc
+          end
+
+        _other ->
+          acc
+      end
+    end)
+  end
+
+  defp collect_preorder(parent_pid, children_map, visited) do
+    children = Map.get(children_map, parent_pid, [])
+
+    Enum.reduce(children, {[], visited}, fn child_pid, {acc_pids, acc_visited} ->
+      if MapSet.member?(acc_visited, child_pid) do
+        {acc_pids, acc_visited}
+      else
+        next_visited = MapSet.put(acc_visited, child_pid)
+
+        {child_descendants, final_visited} =
+          collect_preorder(child_pid, children_map, next_visited)
+
+        {acc_pids ++ [child_pid | child_descendants], final_visited}
+      end
+    end)
+  end
+
+  defp kill_pids([_ | _] = pids) do
+    case System.find_executable("kill") do
+      nil ->
+        :ok
+
+      kill_bin ->
+        pid_args = pids |> Enum.uniq() |> Enum.map(&Integer.to_string/1)
+        System.cmd(kill_bin, ["-9" | pid_args], stderr_to_stdout: true)
+        :ok
     end
   end
 

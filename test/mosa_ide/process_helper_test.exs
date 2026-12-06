@@ -86,6 +86,82 @@ defmodule MosaIde.ProcessHelperTest do
       assert {:error, :invalid_options} =
                ProcessHelper.fetch_pos_integer([timeout: "10"], :timeout, 500)
     end
+
+    test "validate_pl_filename/1 が安全な .pl ファイル名のみ許可し、不正名を拒否する" do
+      assert {:ok, "main.pl"} == ProcessHelper.validate_pl_filename("main.pl")
+      assert {:ok, "テスト_1.pl"} == ProcessHelper.validate_pl_filename("テスト_1.pl")
+
+      for invalid <- [
+            "",
+            ".pl",
+            "..pl",
+            "main.PL",
+            "main.txt",
+            "-main.pl",
+            "../main.pl",
+            "dir/main.pl",
+            "dir\\main.pl",
+            "main\n.pl",
+            "main\0.pl",
+            :main,
+            nil
+          ] do
+        assert {:error, :invalid_options} == ProcessHelper.validate_pl_filename(invalid)
+      end
+    end
+  end
+
+  describe "ファイル読み込み・ハッシュ算出ヘルパー" do
+    test "compute_file_sha256/1 が SHA-256 を小文字 16 進で算出し、欠損ファイルはエラーを返す" do
+      assert {:ok, tmp_dir} = ProcessHelper.create_temp_dir("mosa_helper_sha")
+      on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
+      file_path = Path.join(tmp_dir, "sample.bin")
+      File.write!(file_path, "hello mosa\n")
+
+      expected =
+        :crypto.hash(:sha256, "hello mosa\n")
+        |> Base.encode16(case: :lower)
+
+      assert {:ok, ^expected} = ProcessHelper.compute_file_sha256(file_path)
+
+      empty_path = Path.join(tmp_dir, "empty.bin")
+      File.write!(empty_path, "")
+
+      expected_empty =
+        :crypto.hash(:sha256, "")
+        |> Base.encode16(case: :lower)
+
+      assert {:ok, ^expected_empty} = ProcessHelper.compute_file_sha256(empty_path)
+
+      missing_path = Path.join(tmp_dir, "missing.bin")
+
+      assert {:error, {:read_artifact_failed, :enoent}} =
+               ProcessHelper.compute_file_sha256(missing_path)
+    end
+
+    test "read_bounded_file/2 が上限境界・欠損・負数上限・ディレクトリ指定を適切に処理する" do
+      assert {:ok, tmp_dir} = ProcessHelper.create_temp_dir("mosa_helper_read")
+      on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
+      file_path = Path.join(tmp_dir, "stderr.log")
+      File.write!(file_path, "12345")
+
+      assert {:ok, "12345"} == ProcessHelper.read_bounded_file(file_path, 5)
+      assert {:ok, "12345"} == ProcessHelper.read_bounded_file(file_path, 10)
+      assert {:error, :output_overflow} == ProcessHelper.read_bounded_file(file_path, 4)
+      assert {:error, :output_overflow} == ProcessHelper.read_bounded_file(file_path, -1)
+
+      empty_path = Path.join(tmp_dir, "empty.log")
+      File.write!(empty_path, "")
+      assert {:ok, ""} == ProcessHelper.read_bounded_file(empty_path, 0)
+
+      missing_path = Path.join(tmp_dir, "not_found.log")
+      assert {:ok, ""} == ProcessHelper.read_bounded_file(missing_path, 16)
+
+      assert {:error, {:read_stderr_failed, :eisdir}} ==
+               ProcessHelper.read_bounded_file(tmp_dir, 16)
+    end
   end
 
   describe "Port 制御ヘルパー" do
@@ -134,6 +210,119 @@ defmodule MosaIde.ProcessHelperTest do
       assert :ok == ProcessHelper.safe_close_port(port)
       assert {:error, :not_running} == ProcessHelper.send_port_command(port, "hello\n")
       assert {:error, :not_running} == ProcessHelper.send_port_command(nil, "hello\n")
+    end
+
+    test "force_stop_port_tree/2 が親プロセスと子孫プロセスを一括停止し、閉じたポートや nil でも安全に :ok を返す" do
+      sh_bin = System.find_executable("sh")
+      assert is_binary(sh_bin)
+
+      assert {:ok, port} =
+               ProcessHelper.safe_open_port(sh_bin, [
+                 :binary,
+                 :exit_status,
+                 args: ["-c", "sleep 30 & echo $!; wait"]
+               ])
+
+      parent_os_pid = ProcessHelper.fetch_os_pid(port)
+      assert is_integer(parent_os_pid) and parent_os_pid > 0
+
+      child_os_pid = receive_pid_line(port)
+      assert is_integer(child_os_pid) and child_os_pid > 0
+      assert os_process_alive?(parent_os_pid)
+      assert os_process_alive?(child_os_pid)
+
+      assert :ok == ProcessHelper.force_stop_port_tree(port, parent_os_pid)
+      assert Port.info(port) == nil
+      assert wait_until(fn -> not os_process_alive?(parent_os_pid) end)
+      assert wait_until(fn -> not os_process_alive?(child_os_pid) end)
+
+      # 閉じたポートや nil に対する再呼び出しでも安全に :ok を返すこと
+      assert :ok == ProcessHelper.force_stop_port_tree(port, parent_os_pid)
+      assert :ok == ProcessHelper.force_stop_port_tree(nil, nil)
+    end
+
+    test "force_stop_port_tree/2 が親→子→孫の 3 階層ツリーを親先頭順（pre-order）で停止し、親の wait 復帰後処理を抑止する" do
+      sh_bin = System.find_executable("sh")
+      assert is_binary(sh_bin)
+
+      assert {:ok, tmp_dir} = ProcessHelper.create_temp_dir("mosa_helper_tree")
+      on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
+      marker_file = Path.join(tmp_dir, "parent_resumed_after_child")
+
+      script = """
+      sh -c 'sleep 30 & echo "GRANDCHILD:$!"; wait' &
+      child_pid=$!
+      echo "CHILD:$child_pid"
+      wait "$child_pid"
+      printf "resumed" > "#{marker_file}"
+      """
+
+      assert {:ok, port} =
+               ProcessHelper.safe_open_port(sh_bin, [
+                 :binary,
+                 :exit_status,
+                 args: ["-c", script]
+               ])
+
+      parent_os_pid = ProcessHelper.fetch_os_pid(port)
+      assert is_integer(parent_os_pid) and parent_os_pid > 0
+
+      %{child: child_os_pid, grandchild: grandchild_os_pid} = receive_tree_pids(port)
+      assert os_process_alive?(parent_os_pid)
+      assert os_process_alive?(child_os_pid)
+      assert os_process_alive?(grandchild_os_pid)
+
+      assert :ok == ProcessHelper.force_stop_port_tree(port, parent_os_pid)
+      assert Port.info(port) == nil
+      assert wait_until(fn -> not os_process_alive?(parent_os_pid) end)
+      assert wait_until(fn -> not os_process_alive?(child_os_pid) end)
+      assert wait_until(fn -> not os_process_alive?(grandchild_os_pid) end)
+
+      # 親が子より先に SIGKILL されるため、子終了後の wait 復帰処理は実行されない
+      refute File.exists?(marker_file)
+    end
+  end
+
+  describe "隔離ワーカー実行ヘルパー" do
+    test "run_in_isolated_worker/2 が専用一時ディレクトリを自動回収し、異常終了を crash_tag へ正規化する" do
+      parent = self()
+
+      result =
+        ProcessHelper.run_in_isolated_worker(
+          [temp_prefix: "mosa_helper_worker", crash_tag: :worker_crashed],
+          fn work_dir, watcher ->
+            send(parent, {:work_dir, work_dir})
+            assert File.dir?(work_dir)
+            assert :ok == ProcessHelper.check_watched_alive(watcher)
+            {:ok, :completed}
+          end
+        )
+
+      assert {:ok, :completed} == result
+      assert_receive {:work_dir, work_dir}
+      refute File.exists?(work_dir)
+
+      assert {:error, {:worker_crashed, :forced_crash}} ==
+               ProcessHelper.run_in_isolated_worker(
+                 [temp_prefix: "mosa_helper_worker", crash_tag: :worker_crashed],
+                 fn _work_dir, _watcher -> exit(:forced_crash) end
+               )
+    end
+
+    test "run_in_isolated_worker/2 が :owner プロセスの停止を check_watched_alive/1 で検知する" do
+      {owner_pid, owner_ref} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^owner_ref, :process, ^owner_pid, :normal}
+
+      assert {:error, :cancelled} ==
+               ProcessHelper.run_in_isolated_worker(
+                 [
+                   owner: owner_pid,
+                   temp_prefix: "mosa_helper_worker",
+                   crash_tag: :worker_crashed
+                 ],
+                 fn _work_dir, _watcher -> {:ok, :should_not_run} end
+               )
     end
   end
 
@@ -271,6 +460,55 @@ defmodule MosaIde.ProcessHelperTest do
 
       assert warn_log =~ "TestMod call :op exited unexpectedly: :boom_bug"
     end
+  end
+
+  defp receive_pid_line(port, acc \\ "") do
+    receive do
+      {^port, {:data, chunk}} ->
+        buffer = acc <> chunk
+
+        case String.split(buffer, "\n", parts: 2) do
+          [line, _rest] ->
+            line |> String.trim() |> String.to_integer()
+
+          [_incomplete] ->
+            receive_pid_line(port, buffer)
+        end
+    after
+      2_000 ->
+        flunk("子プロセスの PID 出力を受信できませんでした (buffer=#{inspect(acc)})")
+    end
+  end
+
+  defp receive_tree_pids(port, acc \\ "", found \\ %{})
+
+  defp receive_tree_pids(_port, _acc, %{child: _, grandchild: _} = found), do: found
+
+  defp receive_tree_pids(port, acc, found) do
+    receive do
+      {^port, {:data, chunk}} ->
+        buffer = acc <> chunk
+        {lines, rest} = split_complete_lines(buffer)
+
+        next_found =
+          Enum.reduce(lines, found, fn line, map ->
+            case String.split(String.trim(line), ":", parts: 2) do
+              ["CHILD", pid_str] -> Map.put(map, :child, String.to_integer(pid_str))
+              ["GRANDCHILD", pid_str] -> Map.put(map, :grandchild, String.to_integer(pid_str))
+              _other -> map
+            end
+          end)
+
+        receive_tree_pids(port, rest, next_found)
+    after
+      2_000 ->
+        flunk("子・孫プロセスの PID 出力を受信できませんでした (found=#{inspect(found)}, buffer=#{inspect(acc)})")
+    end
+  end
+
+  defp split_complete_lines(buffer) do
+    parts = String.split(buffer, "\n")
+    {Enum.slice(parts, 0..-2//1), List.last(parts)}
   end
 
   defp os_process_alive?(os_pid) do
