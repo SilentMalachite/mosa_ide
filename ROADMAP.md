@@ -99,3 +99,37 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
   - Step 5-4d: `assets/js/prolog_completion.js` / `assets/js/app.js`（Monaco `"mosa-prolog"` 言語登録・文脈認識補完・日本語置換範囲・二重括弧回避・バッファ内ユーザー定義述語抽出・1回取得キャッシュ・多重登録防止）
   - Step 5-4e: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs` / `ROADMAP.md`（補完用 `data-*` 属性と `editor_opts/0` 統合・結合テスト追加・ロードマップ完了更新）
   - レビュー対応: `MosaBin.resolve_real_path/1` 共通化と `CompletionCatalog` の `mosa 0.5.x` 完全準拠化・`:hybrid` オーバーレイマージ導入、`CompletionLoader` の実体側 `../lib` 優先・文単位逐次トークナイズ・ISO エスケープ／DCG `//N`／括弧付き区切り記号対応・`max_files` 上限付きフィンガープリント・`encoded_response/1` 事前キャッシュと差分書込、`CompletionController` の定数時間応答、`prolog_completion.js` の変数先頭抑止・`triggerCharacters` 修正・シングルクォート／`=..`／`mod:\+`・`WeakMap` モデル解析キャッシュ・非同期自動回復・日本語識別子境界／Monarch 日本語変数／コードスパン安全化、`test/js/prolog_completion_test.mjs` 新設、`README` / `SECURITY.md` / `.gitignore` 整合
+
+---
+
+## Step 6: IDE体験の深化と保守・品質基盤の強化
+**目的**: 品質検証の自動化と LiveView コンポーネント分割によって保守基盤を整えたうえで、Monaco 言語支援（ホバー・定義ジャンプ・診断マーカー）とエディタ操作性・ファイル入出力を段階的に強化する（各サブステップは最大 3 ファイル以内）。
+
+- [ ] **品質基盤の整備（CI 導入 ＆ EditorLive 分割）**
+  - Step 6-1a: `.github/workflows/ci.yml` / `README.md` / `README.ja.md`（最小権限 GitHub Actions CI ワークフロー導入と検証手順同期）
+  - Step 6-1b: `lib/mosa_ide_web/live/editor_components.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `ROADMAP.md`（ヘッダ・出力・テスト・デバッガ各パネルの Function Component 分離）
+  - Step 6-1c: `lib/mosa_ide_web/live/editor_components.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（ビルドパネル・共通ヘルパー分離と不変条件テスト補強）
+- [ ] **Monaco 言語機能の第 2 弾（ホバー・定義ジャンプ・診断マーカー）**
+  - Step 6-2a: `assets/js/prolog_language_features.js` / `assets/js/prolog_completion.js`（または `assets/js/app.js`） / `test/js/prolog_language_features_test.mjs`（辞書キャッシュ・`WeakMap` 共有による `HoverProvider`・`DefinitionProvider`・多重登録防止と JS 単体テスト）
+  - Step 6-2b: `lib/mosa_ide/diagnostic_parser.ex` / `test/mosa_ide/diagnostic_parser_test.exs`（`consult`・`mosatest`・`mosac` 出力からの `main.pl` 行・列・重要度パース）
+  - Step 6-2c: `lib/mosa_ide_web/live/editor_live.ex` / `assets/js/prolog_language_features.js` / `test/mosa_ide_web/live/editor_live_test.exs`（`prolog:diagnostics` / `prolog:reveal_line` による Monaco 波線マーカー・エラー行ジャンプ・編集／成功／リセット時自動クリア）
+- [ ] **エディタ操作性 ＆ ファイル入出力の強化**
+  - Step 6-3a: `assets/js/editor_shortcuts.js` / `lib/mosa_ide_web/live/editor_live.ex`（または `assets/js/app.js`） / `test/js/editor_shortcuts_test.mjs`（`Cmd/Ctrl+Enter` 即時実行・IME 誤送信抑止・クエリ履歴 `↑`/`↓` の `sessionStorage` 保持）
+  - Step 6-3b: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs` / `ROADMAP.md`（クライアント側 File API による `.pl` 読み込み［256 KiB・UTF-8 検証］・`.pl` ダウンロード保存・サンプルプリセット切替）
+  - 備考（発展・任意）: 複数 `.pl` ファイル仮想ワークスペースは Step 6-3b 完了後に要否を判断
+- **完了条件**
+  - `mix format --check-formatted`、`mix compile --warnings-as-errors`、`mix test`、および `node --test test/js/*.mjs` が全件パスすること。
+
+---
+
+## Step 7: ローカル環境向けリリース対応（`mix release`）
+**目的**: Elixir / Phoenix の開発ツールチェーン（`mix phx.server`）を使わずに、ローカル環境へ自己完結型バイナリ群としてビルド・起動できる `mix release` 構成を整備する（各サブステップは最大 3 ファイル以内）。
+
+- [ ] **リリース構成とローカル起動設定の最適化**
+  - Step 7-1a: `mix.exs` / `config/runtime.exs` / `test/mosa_ide/release_config_test.exs`（`releases` 定義とローカルリリース向けビルドエイリアス追加、`prod` ローカル起動時の `SECRET_KEY_BASE` 扱い・`PORT` / `PHX_SERVER` 既定値・ループバック限定バインド `127.0.0.1` 維持の検証）
+  - Step 7-1b: `rel/overlays/bin/server` / `rel/env.sh.eex`（必要時） / `config/prod.exs`（`mix phx.gen.release` 相当のローカル起動ラッパー `bin/server`・静的アセット `mix assets.deploy` 連携・`MOSA_BIN_PATH` / `MOSA_LIB` 引き継ぎ整備）
+- [ ] **ローカルリリース起動検証とドキュメント整備**
+  - Step 7-2: `README.md` / `README.ja.md` / `ROADMAP.md`（`MIX_ENV=prod mix assets.deploy && MIX_ENV=prod mix release` のビルド手順、`bin/server` でのローカル起動・停止手順、環境変数一覧とセキュリティ前提の追記、ロードマップ完了更新）
+- **完了条件**
+  - `MIX_ENV=prod mix assets.deploy && MIX_ENV=prod mix release` でリリース成果物が生成でき、ローカルの `127.0.0.1` 上で `bin/server` から起動してエディタ表示・クエリ実行・補完が動作すること。
+  - `mix format --check-formatted`、`mix compile --warnings-as-errors`、`mix test`、および `node --test test/js/*.mjs` が全件パスすること。
