@@ -14,54 +14,151 @@ import Config
 #
 #     PHX_SERVER=true bin/mosa_ide start
 #
-# Alternatively, you can use `mix phx.gen.release` to generate a `bin/server`
-# script that automatically sets the env var above.
-if System.get_env("PHX_SERVER") do
-  config :mosa_ide, MosaIdeWeb.Endpoint, server: true
+# Alternatively, use the generated `bin/server` wrapper script that
+# automatically sets `PHX_SERVER=true`.
+parse_bool_env = fn env_var ->
+  case System.get_env(env_var) do
+    nil ->
+      :unset
+
+    raw ->
+      case raw |> String.trim() |> String.downcase() do
+        "" ->
+          :unset
+
+        value when value in ["true", "1", "yes", "on"] ->
+          {:ok, true}
+
+        value when value in ["false", "0", "no", "off"] ->
+          {:ok, false}
+
+        _other ->
+          raise ArgumentError,
+                "環境変数 #{env_var} には true/false（または 1/0, yes/no, on/off）を指定してください（指定値: #{inspect(raw)}）。"
+      end
+  end
 end
 
-port = String.to_integer(System.get_env("PORT", "4000"))
+parse_port_env = fn default_port ->
+  case System.get_env("PORT") do
+    nil ->
+      {:default, default_port}
 
-config :mosa_ide, MosaIdeWeb.Endpoint, http: [port: port]
+    raw ->
+      trimmed = String.trim(raw)
+
+      if trimmed == "" do
+        {:default, default_port}
+      else
+        case Integer.parse(trimmed) do
+          {parsed, ""} when parsed in 1..65535 ->
+            {:explicit, parsed}
+
+          _other ->
+            raise ArgumentError,
+                  "環境変数 PORT には 1〜65535 の整数を指定してください（指定値: #{inspect(raw)}）。"
+        end
+      end
+  end
+end
+
+case parse_bool_env.("PHX_SERVER") do
+  {:ok, enabled?} ->
+    config :mosa_ide, MosaIdeWeb.Endpoint, server: enabled?
+
+  :unset ->
+    :ok
+end
+
+{port_source, port} = parse_port_env.(4000)
+
+# test 環境では config/test.exs の既定ポート（4002）を尊重し、PORT 明示時のみ上書きする
+if config_env() != :test or port_source == :explicit do
+  config :mosa_ide, MosaIdeWeb.Endpoint, http: [port: port]
+end
 
 if config_env() == :dev do
+  # Elixir 1.18 でも設定を展開できるよう、対応バージョンでのみ E を実行時に指定する。
+  regex_options = if Version.match?(System.version(), ">= 1.19.3"), do: "E", else: ""
+
   # Reload browser tabs when matching files change.
   config :mosa_ide, MosaIdeWeb.Endpoint,
     live_reload: [
       web_console_logger: true,
       patterns: [
         # Static assets, except user uploads
-        ~r"priv/static/(?!uploads/).*\.(js|css|png|jpeg|jpg|gif|svg)$"E,
+        Regex.compile!(
+          ~S"priv/static/(?!uploads/).*\.(js|css|png|jpeg|jpg|gif|svg)$",
+          regex_options
+        ),
         # Gettext translations
-        ~r"priv/gettext/.*\.po$"E,
+        Regex.compile!(~S"priv/gettext/.*\.po$", regex_options),
         # Router, Controllers, LiveViews and LiveComponents
-        ~r"lib/mosa_ide_web/router\.ex$"E,
-        ~r"lib/mosa_ide_web/(controllers|live|components)/.*\.(ex|heex)$"E
+        Regex.compile!(~S"lib/mosa_ide_web/router\.ex$", regex_options),
+        Regex.compile!(
+          ~S"lib/mosa_ide_web/(controllers|live|components)/.*\.(ex|heex)$",
+          regex_options
+        )
       ]
     ]
 end
 
 if config_env() == :prod do
-  # The secret key base is used to sign/encrypt cookies and other secrets.
-  # A default value is used in config/dev.exs and config/test.exs but you
-  # want to use a different value for prod and you most likely don't want
-  # to check this value into version control, so we use an environment
-  # variable instead.
+  # ローカル専用 Web IDE のため、SECRET_KEY_BASE が未指定・空文字の場合は
+  # 起動ごとに 64 バイト以上の暗号論的乱数から一時鍵を自動生成する。
+  # セッション署名を再起動後も維持したい場合は 64 バイト以上の SECRET_KEY_BASE を明示指定する。
   secret_key_base =
-    System.get_env("SECRET_KEY_BASE") ||
-      raise """
-      environment variable SECRET_KEY_BASE is missing.
-      You can generate one by calling: mix phx.gen.secret
-      """
+    case System.get_env("SECRET_KEY_BASE") do
+      nil ->
+        :crypto.strong_rand_bytes(64) |> Base.url_encode64(padding: false)
 
-  host = System.get_env("PHX_HOST") || "localhost"
+      raw ->
+        trimmed = String.trim(raw)
 
-  config :mosa_ide, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
+        cond do
+          trimmed == "" ->
+            :crypto.strong_rand_bytes(64) |> Base.url_encode64(padding: false)
+
+          String.contains?(trimmed, ["\n", "\r", <<0>>]) ->
+            raise ArgumentError,
+                  "環境変数 SECRET_KEY_BASE に改行文字や NUL バイトは指定できません。"
+
+          byte_size(trimmed) < 64 ->
+            raise ArgumentError,
+                  "環境変数 SECRET_KEY_BASE は 64 バイト以上を指定してください（`mix phx.gen.secret` で生成できます）。"
+
+          true ->
+            trimmed
+        end
+    end
+
+  # ループバック専用 Web IDE のため、PHX_HOST は localhost または 127.0.0.1 のみを許可する
+  host =
+    case System.get_env("PHX_HOST") do
+      nil ->
+        "localhost"
+
+      raw ->
+        case raw |> String.trim() |> String.downcase() do
+          "" ->
+            "localhost"
+
+          allowed when allowed in ["localhost", "127.0.0.1"] ->
+            allowed
+
+          _other ->
+            raise ArgumentError,
+                  "環境変数 PHX_HOST にはローカル専用の localhost または 127.0.0.1 のみ指定できます（指定値: #{inspect(raw)}）。"
+        end
+    end
+
+  # 単一ノードのローカル実行専用のためクラスタリングは無効化する
+  config :mosa_ide, :dns_cluster_query, :ignore
 
   config :mosa_ide, MosaIdeWeb.Endpoint,
     url: [host: host, port: port, scheme: "http"],
     # localhost と 127.0.0.1 の双方からの接続を許可しつつ、外部オリジンからの WebSocket 接続を遮断する
-    check_origin: Enum.uniq(["//localhost", "//127.0.0.1", "//#{host}"]),
+    check_origin: ["//localhost", "//127.0.0.1"],
     http: [
       # ローカル専用 Web IDE のため、prod 環境でもループバック（127.0.0.1）のみにバインドする。
       # Prolog 処理系はホストのファイル入出力を実行でき、認証・同時セッション数上限を持たないため、

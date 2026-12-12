@@ -15,11 +15,13 @@ defmodule MosaIdeWeb.EditorLive do
     BuildArtifactStore,
     Builder,
     DebugSession,
+    DiagnosticParser,
     ProcessHelper,
     Session,
-    TestRunner,
-    TraceParser
+    TestRunner
   }
+
+  alias MosaIdeWeb.EditorComponents
 
   # クエリ入力・コードサイズ・出力・トレース履歴の安全上限
   @max_query_length 4_096
@@ -55,6 +57,99 @@ defmodule MosaIdeWeb.EditorLive do
       parent(Y, Z).
   """
 
+  # ワンクリックで読み込める代表的な Prolog サンプルプリセット一覧
+  @sample_presets [
+    %{
+      id: "family",
+      label: "親子関係（基本）",
+      query: "grandparent(alice, Who).",
+      code: @initial_code
+    },
+    %{
+      id: "lists",
+      label: "リスト操作・再帰",
+      query: "my_reverse([1, 2, 3, 4], Reversed).",
+      code: """
+      % サンプル: リスト操作と再帰（連結・反転・合計）
+      my_append([], Ys, Ys).
+      my_append([X | Xs], Ys, [X | Zs]) :-
+          my_append(Xs, Ys, Zs).
+
+      my_reverse(List, Reversed) :-
+          my_reverse_acc(List, [], Reversed).
+
+      my_reverse_acc([], Acc, Acc).
+      my_reverse_acc([H | T], Acc, Reversed) :-
+          my_reverse_acc(T, [H | Acc], Reversed).
+
+      sum_list([], 0).
+      sum_list([H | T], Sum) :-
+          sum_list(T, Rest),
+          Sum is H + Rest.
+      """
+    },
+    %{
+      id: "dcg",
+      label: "DCG 文法解析",
+      query: "phrase(sentence, [the, cat, chases, a, mouse]).",
+      code: """
+      % サンプル: DCG（確定節文法）による簡単な英文解析
+      sentence --> noun_phrase, verb_phrase.
+
+      noun_phrase --> determiner, noun.
+      verb_phrase --> verb, noun_phrase.
+
+      determiner --> [the].
+      determiner --> [a].
+
+      noun --> [cat].
+      noun --> [mouse].
+      noun --> [dog].
+
+      verb --> [chases].
+      verb --> [sees].
+      """
+    },
+    %{
+      id: "japanese",
+      label: "日本語述語",
+      query: "先祖(太郎, Who).",
+      code: """
+      % サンプル: 日本語述語と日本語アトムによる推論
+      親(太郎, 花子).
+      親(花子, 健太).
+      親(健太, 美咲).
+
+      先祖(X, Y) :-
+          親(X, Y).
+      先祖(X, Z) :-
+          親(X, Y),
+          先祖(Y, Z).
+      """
+    },
+    %{
+      id: "unit_test",
+      label: "test/3 単体テスト",
+      query: "factorial(5, Result).",
+      code: """
+      % サンプル: mosatest 向けの test/3 単体テスト
+      factorial(0, 1) :- !.
+      factorial(N, Result) :-
+          N > 0,
+          N1 is N - 1,
+          factorial(N1, Sub),
+          Result is N * Sub.
+
+      test(factorial_base, factorial(0, 1), true).
+      test(factorial_five, factorial(5, R), solutions([R = 120])).
+      test(factorial_negative_fails, factorial(-1, _), fail).
+      """
+    }
+  ]
+
+  @doc false
+  def sample_presets, do: @sample_presets
+
   @impl true
   def mount(_params, _session, socket) do
     socket =
@@ -62,6 +157,8 @@ defmodule MosaIdeWeb.EditorLive do
       |> assign(:page_title, "エディタ")
       |> assign(:initial_code, @initial_code)
       |> assign(:code, @initial_code)
+      |> assign(:sample_presets, @sample_presets)
+      |> assign(:selected_preset, "family")
       |> assign(:query_form, to_form(%{"expression" => "grandparent(alice, Who)."}, as: :query))
       |> assign(:has_outputs?, false)
       |> assign(:next_output_id, 1)
@@ -106,6 +203,7 @@ defmodule MosaIdeWeb.EditorLive do
       |> assign(:build_error, nil)
       |> assign(:build_run_seq, 0)
       |> assign(:pending_build_artifact_token, nil)
+      |> assign(:diagnostics, [])
       |> stream(:outputs, [], dom_id: &"output-entry-#{&1.id}")
 
     # 静的レンダリング（connected? == false）では外部プロセスを起動せず、WebSocket 接続後のみセッションを開始する
@@ -142,23 +240,7 @@ defmodule MosaIdeWeb.EditorLive do
   def render(assigns) do
     ~H"""
     <div class="min-h-dvh lg:h-dvh flex flex-col lg:overflow-hidden bg-base-200 text-base-content">
-      <header class="navbar shrink-0 border-b border-base-300 bg-base-100 px-4 sm:px-6">
-        <div class="flex flex-1 items-center gap-3">
-          <.link navigate={~p"/editor"} class="text-base font-bold tracking-tight">
-            Mosa-Prolog IDE
-          </.link>
-          <span id="session-status-badge" class={["badge badge-sm", status_badge_class(@status)]}>
-            {status_label(@status)}
-          </span>
-        </div>
-
-        <nav aria-label="主要ナビゲーション" class="flex flex-none items-center gap-3">
-          <.link navigate={~p"/"} class="btn btn-ghost btn-sm">
-            ホーム
-          </.link>
-          <Layouts.theme_toggle />
-        </nav>
-      </header>
+      <EditorComponents.ide_header status={@status} />
 
       <main class="flex flex-1 min-h-0 flex-col p-4">
         <div
@@ -185,14 +267,98 @@ defmodule MosaIdeWeb.EditorLive do
             aria-labelledby="editor-pane-heading"
             class="flex min-h-[420px] flex-col overflow-hidden rounded-box border border-base-300 bg-base-100 shadow-sm lg:col-span-7 lg:min-h-0"
           >
-            <div class="flex shrink-0 items-center justify-between border-b border-base-300 px-4 py-2.5">
-              <h2 id="editor-pane-heading" class="text-sm font-semibold">
-                コードエディタ（main.pl）
-              </h2>
-              <span class="text-xs text-base-content/60">
-                ローカル編集モード
-              </span>
+            <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-base-300 px-4 py-2.5">
+              <div class="flex items-center gap-2">
+                <h2 id="editor-pane-heading" class="text-sm font-semibold">
+                  コードエディタ（main.pl）
+                </h2>
+                <span class="text-xs text-base-content/60">
+                  ローカル編集モード
+                </span>
+              </div>
+
+              <div
+                id="editor-file-toolbar"
+                role="toolbar"
+                aria-label="ファイル操作とサンプル切替"
+                class="flex flex-wrap items-center gap-2"
+              >
+                <form
+                  id="preset-form"
+                  phx-submit="load_preset"
+                  class="flex items-center gap-1.5"
+                >
+                  <label for="sample-preset-select" class="sr-only">
+                    サンプルプリセット
+                  </label>
+                  <select
+                    id="sample-preset-select"
+                    name="preset"
+                    aria-label="サンプルプリセット"
+                    class="select select-bordered select-xs max-w-44"
+                  >
+                    <option
+                      :for={preset <- @sample_presets}
+                      value={preset.id}
+                      selected={@selected_preset == preset.id}
+                    >
+                      {preset.label}
+                    </option>
+                  </select>
+                  <button
+                    type="submit"
+                    id="load-preset-button"
+                    class="btn btn-ghost btn-xs border border-base-300"
+                  >
+                    サンプル読込
+                  </button>
+                </form>
+
+                <input
+                  type="file"
+                  id="pl-file-input"
+                  accept=".pl,.pro,text/plain"
+                  class="sr-only"
+                  tabindex="-1"
+                  aria-hidden="true"
+                />
+                <button
+                  type="button"
+                  id="open-pl-file-button"
+                  class="btn btn-outline btn-xs"
+                >
+                  .pl を開く
+                </button>
+                <button
+                  type="button"
+                  id="download-pl-file-button"
+                  class="btn btn-outline btn-xs"
+                >
+                  保存 (.pl)
+                </button>
+              </div>
             </div>
+
+            <div
+              id="editor-file-status"
+              phx-update="ignore"
+              hidden
+              role="status"
+              aria-live="polite"
+              class="flex shrink-0 items-center justify-between gap-2 border-b border-base-300 bg-base-200/70 px-4 py-1.5 text-xs"
+            >
+              <span id="editor-file-status-text"></span>
+              <button
+                type="button"
+                id="dismiss-file-status-button"
+                aria-label="通知を閉じる"
+                class="btn btn-ghost btn-xs"
+              >
+                ×
+              </button>
+            </div>
+
+            <EditorComponents.diagnostics_bar diagnostics={@diagnostics} />
 
             <%!-- Monaco Editor が行数に応じて height を書き換えるため、外側でスクロールを吸収する --%>
             <div
@@ -201,6 +367,7 @@ defmodule MosaIdeWeb.EditorLive do
               data-storage-key={editor_storage_key()}
               data-completions-url={~p"/editor/completions"}
               data-editor-language="mosa-prolog"
+              data-max-code-bytes={max_code_bytes()}
               class="flex-1 min-h-0 overflow-y-auto bg-[#282c34]"
             >
               <LiveMonacoEditor.code_editor
@@ -257,7 +424,7 @@ defmodule MosaIdeWeb.EditorLive do
                     class="input input-bordered w-full font-mono text-base"
                   />
                   <p id="prolog-query-hint" class="mt-1.5 text-xs text-base-content/70">
-                    末尾にピリオド「.」を付けて入力してください。
+                    末尾にピリオド「.」を付けて入力してください（Cmd/Ctrl+Enter で実行、↑/↓ で履歴）。
                   </p>
                 </div>
 
@@ -319,864 +486,57 @@ defmodule MosaIdeWeb.EditorLive do
             >
               <h2 id="results-pane-heading" class="sr-only">出力結果・テスト結果・デバッガ・ビルド</h2>
 
-              <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-base-300 px-4 py-2">
-                <div
-                  id="results-tablist"
-                  phx-hook=".ResultsTabList"
-                  role="tablist"
-                  aria-label="結果表示の切り替え"
-                  class="tabs tabs-border tabs-sm"
-                >
-                  <button
-                    type="button"
-                    id="tab-output"
-                    role="tab"
-                    tabindex={if @active_tab == :output, do: "0", else: "-1"}
-                    aria-selected={to_string(@active_tab == :output)}
-                    aria-controls="output-tabpanel"
-                    phx-click="switch_tab"
-                    phx-value-tab="output"
-                    class={[
-                      "tab min-h-11 sm:min-h-8 font-semibold",
-                      @active_tab == :output && "tab-active"
-                    ]}
-                  >
-                    <span id="output-pane-heading">出力結果</span>
-                  </button>
-                  <button
-                    type="button"
-                    id="tab-tests"
-                    role="tab"
-                    tabindex={if @active_tab == :tests, do: "0", else: "-1"}
-                    aria-selected={to_string(@active_tab == :tests)}
-                    aria-controls="test-runner-panel"
-                    phx-click="switch_tab"
-                    phx-value-tab="tests"
-                    class={[
-                      "tab min-h-11 sm:min-h-8 gap-1.5 font-semibold",
-                      @active_tab == :tests && "tab-active"
-                    ]}
-                  >
-                    <span>テスト結果</span>
-                    <span
-                      :if={@test_status != :idle}
-                      id="test-tab-badge"
-                      class={["badge badge-xs", test_status_badge_class(@test_status)]}
-                    >
-                      {test_status_label(@test_status, @test_result)}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    id="tab-debug"
-                    role="tab"
-                    tabindex={if @active_tab == :debug, do: "0", else: "-1"}
-                    aria-selected={to_string(@active_tab == :debug)}
-                    aria-controls="debug-panel"
-                    phx-click="switch_tab"
-                    phx-value-tab="debug"
-                    class={[
-                      "tab min-h-11 sm:min-h-8 gap-1.5 font-semibold",
-                      @active_tab == :debug && "tab-active"
-                    ]}
-                  >
-                    <span>デバッガ</span>
-                    <span
-                      :if={@debug_phase != :idle or @debug_busy?}
-                      id="debug-tab-badge"
-                      class={["badge badge-xs", debug_badge_class(@debug_phase, @debug_busy?)]}
-                    >
-                      {debug_status_label(@debug_phase, @debug_busy?)}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    id="tab-build"
-                    role="tab"
-                    tabindex={if @active_tab == :build, do: "0", else: "-1"}
-                    aria-selected={to_string(@active_tab == :build)}
-                    aria-controls="build-panel"
-                    phx-click="switch_tab"
-                    phx-value-tab="build"
-                    class={[
-                      "tab min-h-11 sm:min-h-8 gap-1.5 font-semibold",
-                      @active_tab == :build && "tab-active"
-                    ]}
-                  >
-                    <span>ビルド</span>
-                    <span
-                      :if={@build_status != :idle}
-                      id="build-tab-badge"
-                      class={[
-                        "badge badge-xs",
-                        build_status_badge_class(build_tab_badge_status(@build_status, @build_error))
-                      ]}
-                    >
-                      {build_status_label(
-                        build_tab_badge_status(@build_status, @build_error),
-                        @build_result
-                      )}
-                    </span>
-                  </button>
-                </div>
+              <EditorComponents.results_tab_bar
+                active_tab={@active_tab}
+                test_form={@test_form}
+                initial_code={@initial_code}
+                test_status={@test_status}
+                test_result={@test_result}
+                debug_phase={@debug_phase}
+                debug_busy?={@debug_busy?}
+                build_status={@build_status}
+                build_result={@build_result}
+                build_error={@build_error}
+                tablist_hook={"#{inspect(__MODULE__)}.ResultsTabList"}
+              />
 
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <.form
-                    for={@test_form}
-                    id="test-runner-form"
-                    phx-submit="run_tests"
-                    class="inline-flex items-center"
-                  >
-                    <input
-                      type="hidden"
-                      id="test-code"
-                      name={@test_form[:code].name}
-                      value={@initial_code}
-                      phx-update="ignore"
-                    />
-                    <button
-                      type="submit"
-                      id="run-tests-button"
-                      disabled={@test_status == :running}
-                      aria-busy={to_string(@test_status == :running)}
-                      class="btn btn-secondary btn-xs min-h-11 sm:min-h-8"
-                    >
-                      {if @test_status == :running, do: "テスト実行中...", else: "テスト実行"}
-                    </button>
-                  </.form>
+              <EditorComponents.output_panel
+                active_tab={@active_tab}
+                status={@status}
+                has_outputs?={@has_outputs?}
+                outputs_stream={@streams.outputs}
+                panel_hook={"#{inspect(__MODULE__)}.OutputAutoScroll"}
+              />
 
-                  <button
-                    :if={@test_status == :running}
-                    type="button"
-                    id="cancel-tests-button"
-                    phx-click="cancel_tests"
-                    class="btn btn-outline btn-warning btn-xs min-h-11 sm:min-h-8"
-                  >
-                    テスト中断
-                  </button>
+              <EditorComponents.test_panel
+                active_tab={@active_tab}
+                test_status={@test_status}
+                test_result={@test_result}
+                test_error={@test_error}
+              />
 
-                  <button
-                    :if={@active_tab == :output}
-                    type="button"
-                    id="clear-output-button"
-                    phx-click="clear_output"
-                    class="btn btn-ghost btn-xs min-h-11 sm:min-h-8"
-                  >
-                    クリア
-                  </button>
+              <EditorComponents.debugger_panel
+                active_tab={@active_tab}
+                debug_phase={@debug_phase}
+                debug_busy?={@debug_busy?}
+                debug_query={@debug_query}
+                debug_entries={@debug_entries}
+                debug_total_steps={@debug_total_steps}
+                debug_goal_stack={@debug_goal_stack}
+                debug_output_lines={@debug_output_lines}
+                debug_error={@debug_error}
+                max_trace_entries={max_trace_entries()}
+                panel_hook={"#{inspect(__MODULE__)}.DebugAutoScroll"}
+              />
 
-                  <button
-                    :if={@active_tab == :tests}
-                    type="button"
-                    id="clear-test-results-button"
-                    phx-click="clear_test_results"
-                    class="btn btn-ghost btn-xs min-h-11 sm:min-h-8"
-                  >
-                    クリア
-                  </button>
-
-                  <button
-                    :if={@active_tab == :debug}
-                    type="button"
-                    id="clear-debug-button"
-                    phx-click="clear_debug"
-                    disabled={@debug_busy? or @debug_phase in [:paused, :awaiting_choice]}
-                    class="btn btn-ghost btn-xs min-h-11 sm:min-h-8"
-                  >
-                    クリア
-                  </button>
-
-                  <button
-                    :if={@active_tab == :build}
-                    type="button"
-                    id="clear-build-button"
-                    phx-click="clear_build"
-                    disabled={@build_status == :running}
-                    class="btn btn-ghost btn-xs min-h-11 sm:min-h-8"
-                  >
-                    クリア
-                  </button>
-                </div>
-              </div>
-
-              <div
-                id="output-tabpanel"
-                role="tabpanel"
-                aria-labelledby="tab-output"
-                hidden={@active_tab != :output}
-                class={["flex flex-1 min-h-0 flex-col", @active_tab != :output && "hidden"]}
-              >
-                <div
-                  id="output-panel"
-                  phx-hook=".OutputAutoScroll"
-                  role="log"
-                  tabindex="0"
-                  aria-live="polite"
-                  aria-atomic="false"
-                  aria-busy={to_string(@status == :running)}
-                  class="flex-1 min-h-0 overflow-y-auto p-4 font-mono text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50"
-                >
-                  <p :if={not @has_outputs?} id="output-empty-state" class="text-base-content/60">
-                    クエリを入力して「実行」を押すと、ここに結果が表示されます。
-                  </p>
-
-                  <ul
-                    id="output-list"
-                    phx-update="stream"
-                    class={["space-y-3", not @has_outputs? && "hidden"]}
-                  >
-                    <li
-                      :for={{dom_id, entry} <- @streams.outputs}
-                      id={dom_id}
-                      class={[
-                        "rounded-box border p-3",
-                        entry.kind == :error && "border-error/40 bg-error/10 text-error",
-                        entry.kind == :info && "border-base-300 bg-base-200/70"
-                      ]}
-                    >
-                      <p :if={entry.query != ""} class="mb-1 text-xs font-semibold opacity-80">
-                        ?- {entry.query}
-                      </p>
-                      <p class="whitespace-pre-wrap break-words">{entry.body}</p>
-                    </li>
-                  </ul>
-                </div>
-              </div>
-
-              <div
-                id="test-runner-panel"
-                role="tabpanel"
-                tabindex="0"
-                aria-labelledby="tab-tests"
-                aria-busy={to_string(@test_status == :running)}
-                hidden={@active_tab != :tests}
-                class={[
-                  "flex-1 min-h-0 overflow-y-auto p-4 text-sm space-y-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50",
-                  @active_tab != :tests && "hidden"
-                ]}
-              >
-                <div
-                  :if={@test_status == :running}
-                  id="test-running-indicator"
-                  role="status"
-                  class="flex items-center gap-2 rounded-box border border-info/40 bg-info/10 p-3 text-info"
-                >
-                  <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>
-                  <span><code>mosatest</code> をバックグラウンド実行しています...</span>
-                </div>
-
-                <div
-                  :if={@test_error}
-                  id="test-error-alert"
-                  role="alert"
-                  class="alert alert-error text-sm"
-                >
-                  <span>{@test_error}</span>
-                </div>
-
-                <div
-                  :if={@test_status == :idle and is_nil(@test_result) and is_nil(@test_error)}
-                  id="test-empty-state"
-                  class="space-y-2 text-base-content/70"
-                >
-                  <p>
-                    「テスト実行」を押すと、<code>mosatest</code>
-                    で <code>test(Name, Goal, Expected).</code>
-                    を実行した結果がここに一覧表示されます。
-                  </p>
-                  <p class="font-mono text-xs text-base-content/60">
-                    例: test(sample, grandparent(alice, charlie), true).
-                  </p>
-                </div>
-
-                <div :if={@test_result} id="test-result-container" class="space-y-3">
-                  <div
-                    id="test-result-summary"
-                    role="status"
-                    class="flex flex-wrap items-center gap-2 rounded-box border border-base-300 bg-base-200/70 p-3"
-                  >
-                    <span
-                      id="test-result-status-badge"
-                      class={["badge badge-sm", test_status_badge_class(@test_result.status)]}
-                    >
-                      {test_status_label(@test_result.status, @test_result)}
-                    </span>
-                    <span class="font-semibold">{@test_result.summary}</span>
-                    <span class="text-xs text-base-content/60">
-                      （{@test_result.duration_ms} ms）
-                    </span>
-                  </div>
-
-                  <ul :if={@test_result.failures != []} id="test-failure-list" class="space-y-2">
-                    <li
-                      :for={failure <- @test_result.failures}
-                      id={"test-failure-entry-#{failure.index}"}
-                      class="rounded-box border border-error/40 bg-error/10 p-3 text-error"
-                    >
-                      <p class="mb-1 text-xs font-semibold opacity-80">
-                        #{failure.index} — {failure.file}
-                      </p>
-                      <p class="font-mono text-xs whitespace-pre-wrap break-words">
-                        {failure.detail}
-                      </p>
-                    </li>
-                  </ul>
-
-                  <div
-                    :if={@test_result.status == :no_tests}
-                    id="test-no-tests-guide"
-                    class="rounded-box border border-warning/40 bg-warning/10 p-3 text-xs space-y-1"
-                  >
-                    <p class="font-semibold">テスト定義の例（<code>test/3</code>）</p>
-                    <p>
-                      期待値（<code>Expected</code>）には <code>true</code>
-                      / <code>fail</code>
-                      / <code>solutions([...])</code>
-                      / <code>error(...)</code>
-                      などを指定できます。
-                    </p>
-                    <p class="font-mono">
-                      test(sample, grandparent(alice, charlie), true).
-                    </p>
-                  </div>
-
-                  <div
-                    :if={@test_result.stdout != ""}
-                    id="test-stdout-section"
-                    class="rounded-box border border-base-300 bg-base-200/50 p-3 space-y-1"
-                  >
-                    <h3 class="text-xs font-semibold text-base-content/70">標準出力</h3>
-                    <pre
-                      id="test-stdout-body"
-                      class="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs"
-                    >{@test_result.stdout}</pre>
-                  </div>
-
-                  <div
-                    :if={@test_result.unmatched_stderr != ""}
-                    id="test-stderr-section"
-                    class="rounded-box border border-error/40 bg-error/10 p-3 space-y-1 text-error"
-                  >
-                    <h3 class="text-xs font-semibold opacity-80">標準エラー出力</h3>
-                    <pre
-                      id="test-stderr-body"
-                      class="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs"
-                    >{@test_result.unmatched_stderr}</pre>
-                  </div>
-                </div>
-              </div>
-
-              <div
-                id="debug-panel"
-                phx-hook=".DebugAutoScroll"
-                role="tabpanel"
-                tabindex="0"
-                aria-labelledby="tab-debug"
-                aria-busy={to_string(@debug_busy?)}
-                hidden={@active_tab != :debug}
-                class={[
-                  "flex-1 min-h-0 overflow-y-auto p-4 text-sm space-y-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50",
-                  @active_tab != :debug && "hidden"
-                ]}
-              >
-                <div
-                  id="debug-controls"
-                  class="space-y-2 rounded-box border border-base-300 bg-base-200/70 p-3"
-                >
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span
-                      id="debug-status-badge"
-                      class={["badge badge-sm", debug_badge_class(@debug_phase, @debug_busy?)]}
-                    >
-                      {debug_status_label(@debug_phase, @debug_busy?)}
-                    </span>
-                    <span
-                      :if={@debug_query}
-                      id="debug-current-query"
-                      class="font-mono text-xs opacity-80"
-                    >
-                      ?- {@debug_query}
-                    </span>
-                    <span
-                      :if={@debug_busy?}
-                      id="debug-running-spinner"
-                      class="loading loading-spinner loading-xs text-info"
-                      aria-hidden="true"
-                    ></span>
-                  </div>
-
-                  <div :if={@debug_phase == :paused} class="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      id="debug-step-creep"
-                      phx-click="debug_step"
-                      phx-value-command="creep"
-                      disabled={@debug_busy?}
-                      class="btn btn-primary btn-xs min-h-11 sm:min-h-8"
-                    >
-                      ステップ (c)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-skip"
-                      phx-click="debug_step"
-                      phx-value-command="skip"
-                      disabled={@debug_busy?}
-                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      スキップ (s)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-leap"
-                      phx-click="debug_step"
-                      phx-value-command="leap"
-                      disabled={@debug_busy?}
-                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      リープ (l)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-retry"
-                      phx-click="debug_step"
-                      phx-value-command="retry"
-                      disabled={@debug_busy?}
-                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      リトライ (r)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-fail"
-                      phx-click="debug_step"
-                      phx-value-command="fail"
-                      disabled={@debug_busy?}
-                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      強制失敗 (f)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-goals"
-                      phx-click="debug_step"
-                      phx-value-command="goals"
-                      disabled={@debug_busy?}
-                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      スタック (g)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-write"
-                      phx-click="debug_step"
-                      phx-value-command="write"
-                      disabled={@debug_busy?}
-                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      展開 (w)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-nodebug"
-                      phx-click="debug_step"
-                      phx-value-command="nodebug"
-                      disabled={@debug_busy?}
-                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      続行 (n)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-abort"
-                      phx-click="debug_step"
-                      phx-value-command="abort"
-                      disabled={@debug_busy?}
-                      class="btn btn-warning btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      中断 (a)
-                    </button>
-                  </div>
-
-                  <div
-                    :if={@debug_phase == :awaiting_choice}
-                    class="flex flex-wrap items-center gap-1.5"
-                  >
-                    <button
-                      type="button"
-                      id="debug-step-next-solution"
-                      phx-click="debug_step"
-                      phx-value-command="next_solution"
-                      disabled={@debug_busy?}
-                      class="btn btn-primary btn-xs min-h-11 sm:min-h-8"
-                    >
-                      次の解 (;)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-accept-solution"
-                      phx-click="debug_step"
-                      phx-value-command="accept_solution"
-                      disabled={@debug_busy?}
-                      class="btn btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      解を確定 (Enter)
-                    </button>
-                    <button
-                      type="button"
-                      id="debug-step-abort"
-                      phx-click="debug_step"
-                      phx-value-command="abort"
-                      disabled={@debug_busy?}
-                      class="btn btn-warning btn-outline btn-xs min-h-11 sm:min-h-8"
-                    >
-                      中断 (a)
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  :if={@debug_error}
-                  id="debug-error-alert"
-                  role="alert"
-                  class="alert alert-error text-sm"
-                >
-                  <span>{@debug_error}</span>
-                </div>
-
-                <div
-                  :if={
-                    @debug_phase == :idle and not @debug_busy? and @debug_entries == [] and
-                      @debug_output_lines == [] and is_nil(@debug_error)
-                  }
-                  id="debug-empty-state"
-                  class="space-y-2 text-base-content/70"
-                >
-                  <p>
-                    「ステップデバッグ開始」を押すと、<code>mosa</code>
-                    のトレース実行履歴（Call / Exit / Redo / Fail / Exception）を
-                    1 ステップずつ確認できます。
-                  </p>
-                </div>
-
-                <div
-                  :if={@debug_goal_stack != []}
-                  id="debug-goal-stack"
-                  class="rounded-box border border-info/40 bg-info/10 p-3 space-y-1.5"
-                >
-                  <h3 class="text-xs font-semibold text-info">ゴールスタック（開いているゴール）</h3>
-                  <ul class="space-y-1 font-mono text-xs">
-                    <li
-                      :for={frame <- @debug_goal_stack}
-                      class="flex items-baseline gap-2 break-all"
-                    >
-                      <span class="badge badge-ghost badge-xs">({frame.depth})</span>
-                      <span>{frame.goal}</span>
-                    </li>
-                  </ul>
-                </div>
-
-                <div :if={@debug_entries != []} class="space-y-2">
-                  <div class="flex items-center justify-between text-xs text-base-content/70">
-                    <span>トレース履歴（合計 {@debug_total_steps} ステップ）</span>
-                    <span :if={@debug_total_steps > max_trace_entries()}>
-                      最新 {max_trace_entries()} 件を表示中
-                    </span>
-                  </div>
-
-                  <ul id="debug-trace-list" class="space-y-1.5 font-mono text-xs">
-                    <li
-                      :for={entry <- @debug_entries}
-                      id={"debug-trace-entry-#{entry.step}"}
-                      data-current={
-                        to_string(@debug_phase == :paused and entry.step == @debug_total_steps)
-                      }
-                      style={"padding-left: #{min(max(entry.depth - 1, 0), 8) * 12 + 8}px"}
-                      class={[
-                        "flex flex-wrap items-center gap-2 rounded-box border border-base-300 bg-base-200/40 py-1.5 pr-3",
-                        (@debug_phase == :paused and entry.step == @debug_total_steps) &&
-                          "ring-1 ring-primary bg-primary/10 border-primary/50"
-                      ]}
-                    >
-                      <span class="text-base-content/50">#{entry.step}</span>
-                      <span class={["badge badge-xs", debug_port_badge_class(entry.port)]}>
-                        {TraceParser.port_label_ja(entry.port)} ({TraceParser.port_label(entry.port)})
-                      </span>
-                      <span class="text-base-content/70">({entry.depth})</span>
-                      <span class="break-all">{entry.goal}</span>
-                    </li>
-                  </ul>
-                </div>
-
-                <div
-                  :if={@debug_output_lines != []}
-                  id="debug-output-section"
-                  class="rounded-box border border-base-300 bg-base-200/50 p-3 space-y-1"
-                >
-                  <h3 class="text-xs font-semibold text-base-content/70">出力・結果</h3>
-                  <pre
-                    id="debug-output-body"
-                    class="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs"
-                  >{Enum.join(@debug_output_lines, "\n")}</pre>
-                </div>
-              </div>
-
-              <div
-                id="build-panel"
-                role="tabpanel"
-                tabindex="0"
-                aria-labelledby="tab-build"
-                aria-busy={to_string(@build_status == :running)}
-                hidden={@active_tab != :build}
-                class={[
-                  "flex-1 min-h-0 overflow-y-auto p-4 text-sm space-y-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50",
-                  @active_tab != :build && "hidden"
-                ]}
-              >
-                <.form
-                  for={@build_form}
-                  id="build-form"
-                  phx-submit="run_build"
-                  class="space-y-3 rounded-box border border-base-300 bg-base-200/70 p-3"
-                >
-                  <input
-                    type="hidden"
-                    id="build-code"
-                    name={@build_form[:code].name}
-                    value={@initial_code}
-                    phx-update="ignore"
-                  />
-
-                  <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
-                    <div class="flex-1 space-y-1">
-                      <label
-                        for="build-output-name"
-                        class="text-xs font-semibold text-base-content/80"
-                      >
-                        出力ファイル名（<code>-o</code>）
-                      </label>
-                      <input
-                        type="text"
-                        id="build-output-name"
-                        name={@build_form[:output_name].name}
-                        value={@build_form[:output_name].value}
-                        maxlength="64"
-                        autocomplete="off"
-                        autocorrect="off"
-                        autocapitalize="none"
-                        spellcheck="false"
-                        placeholder="例: main / 二乗アプリ"
-                        class="input input-bordered input-sm w-full font-mono text-sm"
-                      />
-                    </div>
-
-                    <div class="flex flex-wrap items-center gap-2">
-                      <button
-                        type="submit"
-                        id="run-build-button"
-                        disabled={@build_status == :running}
-                        aria-busy={to_string(@build_status == :running)}
-                        class="btn btn-primary btn-sm min-h-11 sm:min-h-9"
-                      >
-                        {if @build_status == :running, do: "ビルド中...", else: "ビルド実行"}
-                      </button>
-
-                      <button
-                        :if={@build_status == :running}
-                        type="button"
-                        id="cancel-build-button"
-                        phx-click="cancel_build"
-                        class="btn btn-outline btn-warning btn-sm min-h-11 sm:min-h-9"
-                      >
-                        ビルド中断
-                      </button>
-                    </div>
-                  </div>
-
-                  <div class="flex flex-wrap items-center gap-4 text-xs">
-                    <label class="inline-flex cursor-pointer items-center gap-1.5 min-h-8">
-                      <input type="hidden" name={@build_form[:interactive].name} value="false" />
-                      <input
-                        type="checkbox"
-                        id="build-option-interactive"
-                        name={@build_form[:interactive].name}
-                        value="true"
-                        checked={@build_form[:interactive].value in [true, "true"]}
-                        class="checkbox checkbox-xs checkbox-primary"
-                      />
-                      <span>対話モード（<code>--interactive</code>）</span>
-                    </label>
-
-                    <label class="inline-flex cursor-pointer items-center gap-1.5 min-h-8">
-                      <input type="hidden" name={@build_form[:debug].name} value="false" />
-                      <input
-                        type="checkbox"
-                        id="build-option-debug"
-                        name={@build_form[:debug].name}
-                        value="true"
-                        checked={@build_form[:debug].value in [true, "true"]}
-                        class="checkbox checkbox-xs checkbox-primary"
-                      />
-                      <span>デバッグ情報（<code>--debug</code>）</span>
-                    </label>
-
-                    <label class="inline-flex cursor-pointer items-center gap-1.5 min-h-8">
-                      <input type="hidden" name={@build_form[:verbose].name} value="false" />
-                      <input
-                        type="checkbox"
-                        id="build-option-verbose"
-                        name={@build_form[:verbose].name}
-                        value="true"
-                        checked={@build_form[:verbose].value in [true, "true"]}
-                        class="checkbox checkbox-xs checkbox-primary"
-                      />
-                      <span>詳細ログ（<code>--verbose</code>）</span>
-                    </label>
-                  </div>
-                </.form>
-
-                <div
-                  :if={@build_status == :running}
-                  id="build-running-indicator"
-                  role="status"
-                  class="flex items-center gap-2 rounded-box border border-info/40 bg-info/10 p-3 text-info"
-                >
-                  <span class="loading loading-spinner loading-xs" aria-hidden="true"></span>
-                  <span><code>mosac</code> でネイティブ実行ファイルをビルドしています...</span>
-                </div>
-
-                <div
-                  :if={@build_error}
-                  id="build-error-alert"
-                  role="alert"
-                  class="alert alert-error text-sm"
-                >
-                  <span>{@build_error}</span>
-                </div>
-
-                <div
-                  :if={@build_status == :idle and is_nil(@build_result) and is_nil(@build_error)}
-                  id="build-empty-state"
-                  class="space-y-2 text-base-content/70"
-                >
-                  <p>
-                    「ビルド実行」を押すと、<code>mosac</code> でエディタ上のコードをネイティブ実行ファイルへコンパイルします。
-                  </p>
-                  <p class="font-mono text-xs text-base-content/60">
-                    例: :- initialization(main, main). main :- write('Hello'), nl. または --interactive を有効にしてビルド
-                  </p>
-                </div>
-
-                <div :if={@build_result} id="build-result-container" class="space-y-3">
-                  <div
-                    id="build-result-summary"
-                    role="status"
-                    class="flex flex-wrap items-center gap-2 rounded-box border border-base-300 bg-base-200/70 p-3"
-                  >
-                    <span
-                      id="build-result-status-badge"
-                      class={["badge badge-sm", build_status_badge_class(@build_result.status)]}
-                    >
-                      {build_status_label(@build_result.status, @build_result)}
-                    </span>
-                    <span class="font-semibold">{@build_result.summary}</span>
-                    <span class="text-xs text-base-content/60">
-                      （{@build_result.duration_ms} ms）
-                    </span>
-                  </div>
-
-                  <div
-                    :if={
-                      @build_result.status == :succeeded and is_binary(@build_result.artifact_token)
-                    }
-                    id="build-artifact-card"
-                    class="space-y-2 rounded-box border border-success/40 bg-success/10 p-3"
-                  >
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                      <div class="space-y-0.5">
-                        <p class="text-xs font-semibold">
-                          生成ファイル: <span class="font-mono">{@build_result.output_name}</span>
-                          <span
-                            :if={is_integer(@build_result.artifact_size)}
-                            class="text-base-content/70"
-                          >
-                            （{format_byte_size(@build_result.artifact_size)}）
-                          </span>
-                        </p>
-                        <p
-                          :if={is_binary(@build_result.artifact_sha256)}
-                          class="text-xs text-base-content/70"
-                        >
-                          SHA-256:
-                          <code id="build-artifact-sha256" class="break-all">{@build_result.artifact_sha256}</code>
-                        </p>
-                      </div>
-
-                      <a
-                        id="download-artifact-link"
-                        href={~p"/builds/#{@build_result.artifact_token}/download"}
-                        download={@build_result.output_name}
-                        class="btn btn-success btn-sm min-h-11 sm:min-h-9"
-                      >
-                        実行ファイルをダウンロード
-                      </a>
-                    </div>
-
-                    <p class="text-xs text-base-content/70">
-                      ダウンロード後は必要に応じて <code>chmod +x</code> を付与して実行できます（成果物はタブ終了または 10 分で自動削除されます）。
-                    </p>
-                  </div>
-
-                  <ul
-                    :if={@build_result.diagnostics != []}
-                    id="build-diagnostic-list"
-                    class="space-y-2"
-                  >
-                    <li
-                      :for={diag <- @build_result.diagnostics}
-                      id={"build-diagnostic-entry-#{diag.index}"}
-                      class="rounded-box border border-error/40 bg-error/10 p-3 text-error"
-                    >
-                      <p class="mb-1 text-xs font-semibold opacity-80">
-                        #{diag.index} — {diag.file}
-                      </p>
-                      <p class="font-mono text-xs whitespace-pre-wrap break-words">
-                        {diag.detail}
-                      </p>
-                    </li>
-                  </ul>
-
-                  <div
-                    :if={@build_result.stdout != ""}
-                    id="build-stdout-section"
-                    class="rounded-box border border-base-300 bg-base-200/50 p-3 space-y-1"
-                  >
-                    <h3 class="text-xs font-semibold text-base-content/70">標準出力</h3>
-                    <pre
-                      id="build-stdout-body"
-                      class="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs"
-                    >{@build_result.stdout}</pre>
-                  </div>
-
-                  <div
-                    :if={@build_result.unmatched_stderr != ""}
-                    id="build-stderr-section"
-                    class={[
-                      "rounded-box border p-3 space-y-1",
-                      if(@build_result.status == :succeeded,
-                        do: "border-base-300 bg-base-200/50",
-                        else: "border-error/40 bg-error/10 text-error"
-                      )
-                    ]}
-                  >
-                    <h3 class="text-xs font-semibold opacity-80">標準エラー出力</h3>
-                    <pre
-                      id="build-stderr-body"
-                      class="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs"
-                    >{@build_result.unmatched_stderr}</pre>
-                  </div>
-                </div>
-              </div>
+              <EditorComponents.build_panel
+                active_tab={@active_tab}
+                build_form={@build_form}
+                initial_code={@initial_code}
+                build_status={@build_status}
+                build_result={@build_result}
+                build_error={@build_error}
+              />
             </section>
           </div>
         </div>
@@ -1186,17 +546,24 @@ defmodule MosaIdeWeb.EditorLive do
 
       <script :type={Phoenix.LiveView.ColocatedHook} name=".PrologEditorPersistence">
         // 再接続で Monaco Editor が再生成されても編集中のコードを失わないよう sessionStorage へ退避・復元する
-        // 文字入力ごとにサーバーへ送信せず、クエリ送信時のみ隠しフィールドへ同期する
+        // 文字入力ごとにサーバーへ送信せず、実行時のみ隠しフィールドへ同期し、ローカル .pl 入出力とプリセット反映も担う
         export default {
           mounted() {
             this.storageKey = this.el.dataset.storageKey || "mosa_ide:editor:main.pl"
+            this.maxCodeBytes = Number.parseInt(this.el.dataset.maxCodeBytes || "262144", 10) || 262144
             this.editor = null
+            this.pendingCode = null
+            this.fileReadSeq = 0
+            this.submittedSinceEdit = false
             this.saveTimer = null
             this.contentDisposable = null
 
             this.getCurrentCode = () => {
               if (this.editor) {
                 return this.editor.getValue()
+              }
+              if (this.pendingCode !== null) {
+                return this.pendingCode
               }
               try {
                 return window.sessionStorage.getItem(this.storageKey)
@@ -1226,9 +593,10 @@ defmodule MosaIdeWeb.EditorLive do
             }
 
             this.saveNow = () => {
-              if (!this.editor) return
+              const currentCode = this.editor ? this.editor.getValue() : this.pendingCode
+              if (typeof currentCode !== "string") return
               try {
-                window.sessionStorage.setItem(this.storageKey, this.editor.getValue())
+                window.sessionStorage.setItem(this.storageKey, currentCode)
               } catch (_error) {
                 // プライベートブラウジング等で sessionStorage が使えない環境は無視する
               }
@@ -1242,15 +610,207 @@ defmodule MosaIdeWeb.EditorLive do
               }, 200)
             }
 
+            this.showFileStatus = (message, isError = false) => {
+              const bar = document.getElementById("editor-file-status")
+              const textEl = document.getElementById("editor-file-status-text")
+              if (!bar || !textEl) return
+
+              textEl.textContent = message
+              bar.setAttribute("role", isError ? "alert" : "status")
+              bar.classList.toggle("text-error", isError)
+              bar.classList.toggle("bg-error/10", isError)
+              bar.classList.toggle("text-base-content", !isError)
+              bar.classList.toggle("bg-base-200/70", !isError)
+              bar.hidden = false
+            }
+
+            this.hideFileStatus = () => {
+              const bar = document.getElementById("editor-file-status")
+              const textEl = document.getElementById("editor-file-status-text")
+              if (!bar) return
+              if (textEl) textEl.textContent = ""
+              bar.hidden = true
+            }
+
+            // 実行直後は診断バーがなくても、最初の編集で処理中の診断を無効化する。
+            this.invalidateDiagnosticsOnEdit = () => {
+              const diagBar = document.getElementById("editor-diagnostics-bar")
+              if (!this.submittedSinceEdit && (!diagBar || diagBar.dataset.clearing === "true")) return
+              this.submittedSinceEdit = false
+              if (diagBar) diagBar.dataset.clearing = "true"
+              this.pushEvent("clear_editor_diagnostics", {})
+            }
+
+            this.applyLoadedCode = (nextCode) => {
+              if (typeof nextCode !== "string") return
+              this.fileReadSeq += 1
+              this.submittedSinceEdit = false
+
+              if (this.saveTimer) {
+                window.clearTimeout(this.saveTimer)
+                this.saveTimer = null
+              }
+
+              this.pendingCode = nextCode
+
+              if (this.editor) {
+                if (this.editor.getValue() !== nextCode) {
+                  this.editor.setValue(nextCode)
+                }
+                this.pendingCode = null
+              }
+
+              try {
+                window.sessionStorage.setItem(this.storageKey, nextCode)
+              } catch (_error) {
+                // sessionStorage 参照不可時はインメモリ同期のみで続行する
+              }
+
+              for (const inputId of ["prolog-code", "test-code", "debug-code", "build-code"]) {
+                const codeInput = document.getElementById(inputId)
+                if (codeInput) {
+                  codeInput.value = nextCode
+                }
+              }
+            }
+
+            this.handleFileSelected = async (file) => {
+              if (!file) return
+              const readSeq = ++this.fileReadSeq
+
+              const fileName = file.name || "unknown"
+              const lowerName = fileName.toLowerCase()
+              if (!lowerName.endsWith(".pl") && !lowerName.endsWith(".pro")) {
+                this.showFileStatus(
+                  "拡張子が .pl または .pro のファイルを選択してください。",
+                  true
+                )
+                return
+              }
+
+              if (file.size > this.maxCodeBytes) {
+                this.showFileStatus(
+                  "ファイルサイズが上限（256 KiB）を超えています。",
+                  true
+                )
+                return
+              }
+
+              let buffer
+              try {
+                buffer = await file.arrayBuffer()
+              } catch (_error) {
+                if (readSeq !== this.fileReadSeq) return
+                this.showFileStatus("ファイルの読み込みに失敗しました。", true)
+                return
+              }
+              if (readSeq !== this.fileReadSeq) return
+
+              if (buffer.byteLength > this.maxCodeBytes) {
+                this.showFileStatus(
+                  "ファイルサイズが上限（256 KiB）を超えています。",
+                  true
+                )
+                return
+              }
+
+              let decoded
+              try {
+                decoded = new TextDecoder("utf-8", { fatal: true }).decode(buffer)
+              } catch (_error) {
+                this.showFileStatus(
+                  "UTF-8 として解釈できないファイルのため読み込みを中止しました。",
+                  true
+                )
+                return
+              }
+
+              // UTF-8 BOM がある場合は先頭から取り除く
+              if (decoded.startsWith("\uFEFF")) {
+                decoded = decoded.slice(1)
+              }
+
+              if (decoded.includes("\0")) {
+                this.showFileStatus(
+                  "ファイルに利用できない制御文字（NUL バイト）が含まれています。",
+                  true
+                )
+                return
+              }
+
+              this.applyLoadedCode(decoded)
+              window.dispatchEvent(
+                new CustomEvent("phx:prolog:diagnostics", { detail: { markers: [] } })
+              )
+              this.pushEvent("clear_editor_diagnostics", {})
+              this.showFileStatus(`${fileName} を読み込みました。`, false)
+            }
+
+            this.downloadCurrentCode = () => {
+              let code = this.getCurrentCode()
+              if (code === null) {
+                const codeInput = document.getElementById("prolog-code")
+                code = codeInput ? codeInput.value : ""
+              }
+
+              const blob = new Blob([code], { type: "text/plain;charset=utf-8" })
+              const url = URL.createObjectURL(blob)
+              const link = document.createElement("a")
+              link.href = url
+              link.download = "main.pl"
+              document.body.appendChild(link)
+              link.click()
+              link.remove()
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+              this.showFileStatus("main.pl を保存しました。", false)
+            }
+
+            this.onDocumentClick = (ev) => {
+              const rawTarget = ev.target
+              const target =
+                rawTarget && typeof rawTarget.closest === "function"
+                  ? rawTarget
+                  : rawTarget &&
+                      rawTarget.parentElement &&
+                      typeof rawTarget.parentElement.closest === "function"
+                    ? rawTarget.parentElement
+                    : null
+              if (!target) return
+
+              if (target.closest("#open-pl-file-button")) {
+                const fileInput = document.getElementById("pl-file-input")
+                if (fileInput) fileInput.click()
+                return
+              }
+              if (target.closest("#download-pl-file-button")) {
+                this.downloadCurrentCode()
+                return
+              }
+              if (target.closest("#dismiss-file-status-button")) {
+                this.hideFileStatus()
+              }
+            }
+
+            this.onDocumentChange = (ev) => {
+              if (!ev.target || ev.target.id !== "pl-file-input") return
+              const file = ev.target.files && ev.target.files[0]
+              ev.target.value = ""
+              if (file) {
+                this.handleFileSelected(file)
+              }
+            }
+
             // LiveView の submit ハンドラより先に発火させて隠しフィールドへ最新コードを入れる
             this.onDocumentSubmit = (ev) => {
               const id = ev.target && ev.target.id
+              if (id === "preset-form") this.fileReadSeq += 1
               if (
                 id === "query-form" ||
                 id === "test-runner-form" ||
                 id === "debug-start-form" ||
                 id === "build-form"
               ) {
+                this.submittedSinceEdit = true
                 this.saveNow()
                 this.syncCodeInput()
                 if (id === "debug-start-form") {
@@ -1274,34 +834,73 @@ defmodule MosaIdeWeb.EditorLive do
 
               this.editor = editor
 
-              // 退避済みコードがあれば先に復元してから変更監視を開始する
-              try {
-                const saved = window.sessionStorage.getItem(this.storageKey)
-                if (saved !== null && saved !== editor.getValue()) {
-                  editor.setValue(saved)
+              // マウント前に届いたプリセットや読込済みコードがあれば最優先で適用する
+              if (this.pendingCode !== null) {
+                if (this.pendingCode !== editor.getValue()) {
+                  editor.setValue(this.pendingCode)
                 }
-              } catch (_error) {
-                // sessionStorage 参照不可時は初期コードのまま続行する
+                this.pendingCode = null
+              } else {
+                // 退避済みコードがあれば先に復元してから変更監視を開始する
+                try {
+                  const saved = window.sessionStorage.getItem(this.storageKey)
+                  if (saved !== null && saved !== editor.getValue()) {
+                    editor.setValue(saved)
+                  }
+                } catch (_error) {
+                  // sessionStorage 参照不可時は初期コードのまま続行する
+                }
               }
 
               this.syncCodeInput()
 
               this.contentDisposable = editor.onDidChangeModelContent(() => {
+                // setValue によるファイル・プリセット反映時は呼び出し側で診断を消去する。
+                if (this.pendingCode !== null) return
+                this.fileReadSeq += 1
                 this.scheduleSave()
+                this.invalidateDiagnosticsOnEdit()
               })
             }
+
+            this.handleEvent("prolog:load_preset", (payload) => {
+              if (!payload || typeof payload !== "object") return
+
+              if (typeof payload.code === "string") {
+                this.applyLoadedCode(payload.code)
+              }
+              if (typeof payload.query === "string") {
+                const queryInput = document.getElementById("prolog-query")
+                if (queryInput) {
+                  queryInput.value = payload.query
+                  queryInput.dispatchEvent(new Event("input", { bubbles: true }))
+                }
+                const debugExprInput = document.getElementById("debug-expression")
+                if (debugExprInput) {
+                  debugExprInput.value = payload.query
+                }
+              }
+              if (typeof payload.label === "string" && payload.label.length > 0) {
+                this.showFileStatus(`サンプル「${payload.label}」を読み込みました。`, false)
+              }
+            })
 
             this.syncCodeInput()
             this.syncDebugExpression()
             this.el.addEventListener("lme:editor_mounted", this.onEditorMounted)
             document.addEventListener("submit", this.onDocumentSubmit, true)
+            document.addEventListener("click", this.onDocumentClick)
+            document.addEventListener("change", this.onDocumentChange)
             window.addEventListener("pagehide", this.saveNow)
           },
 
           destroyed() {
+            this.fileReadSeq += 1
             this.saveNow()
             this.el.removeEventListener("lme:editor_mounted", this.onEditorMounted)
             document.removeEventListener("submit", this.onDocumentSubmit, true)
+            document.removeEventListener("click", this.onDocumentClick)
+            document.removeEventListener("change", this.onDocumentChange)
             window.removeEventListener("pagehide", this.saveNow)
             if (this.saveTimer) {
               window.clearTimeout(this.saveTimer)
@@ -1312,6 +911,7 @@ defmodule MosaIdeWeb.EditorLive do
               this.contentDisposable = null
             }
             this.editor = null
+            this.pendingCode = null
           }
         }
       </script>
@@ -1567,7 +1167,8 @@ defmodule MosaIdeWeb.EditorLive do
        |> update(:test_run_seq, &(&1 + 1))
        |> assign(:test_status, :idle)
        |> assign(:test_result, nil)
-       |> assign(:test_error, "テストの実行を中断しました。")}
+       |> assign(:test_error, "テストの実行を中断しました。")
+       |> clear_diagnostics_for_source(:test)}
     else
       {:noreply, socket}
     end
@@ -1580,14 +1181,69 @@ defmodule MosaIdeWeb.EditorLive do
      socket
      |> assign(:test_status, next_status)
      |> assign(:test_result, nil)
-     |> assign(:test_error, nil)}
+     |> assign(:test_error, nil)
+     |> clear_diagnostics_for_source(:test)}
   end
 
   def handle_event("clear_output", _params, socket) do
     {:noreply,
      socket
      |> stream(:outputs, [], reset: true)
-     |> assign(:has_outputs?, false)}
+     |> assign(:has_outputs?, false)
+     |> clear_diagnostics_for_source(:consult)}
+  end
+
+  def handle_event("reveal_diagnostic_line", params, socket) when is_map(params) do
+    case parse_reveal_position(params) do
+      {:ok, line, column} ->
+        {:noreply, push_event(socket, "prolog:reveal_line", %{line: line, column: column})}
+
+      :error ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("reveal_diagnostic_line", _params, socket) do
+    {:noreply, socket}
+  end
+
+  def handle_event("load_preset", %{"preset" => preset_id}, socket) when is_binary(preset_id) do
+    case find_sample_preset(preset_id) do
+      nil ->
+        {:noreply, socket}
+
+      preset ->
+        socket =
+          socket
+          |> assign(:selected_preset, preset.id)
+          |> assign(:code, preset.code)
+          |> assign(:query_form, to_form(%{"expression" => preset.query}, as: :query))
+          |> assign(:debug_form, to_form(%{"expression" => preset.query}, as: :debug))
+          |> invalidate_running_diagnostics()
+          |> clear_diagnostics()
+          |> push_event("prolog:load_preset", %{
+            id: preset.id,
+            label: preset.label,
+            code: preset.code,
+            query: preset.query
+          })
+
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("load_preset", _params, socket) do
+    {:noreply, socket}
+  end
+
+  def handle_event("clear_editor_diagnostics", _params, socket) do
+    socket = invalidate_running_diagnostics(socket)
+
+    if socket.assigns.diagnostics != [] do
+      {:noreply, clear_diagnostics(socket)}
+    else
+      {:noreply, socket}
+    end
   end
 
   def handle_event("start_debug", %{"debug" => debug_params}, socket) when is_map(debug_params) do
@@ -1640,7 +1296,8 @@ defmodule MosaIdeWeb.EditorLive do
        |> assign(:debug_total_steps, 0)
        |> assign(:debug_goal_stack, [])
        |> assign(:debug_output_lines, [])
-       |> assign(:debug_error, nil)}
+       |> assign(:debug_error, nil)
+       |> clear_diagnostics_for_source(:consult)}
     end
   end
 
@@ -1678,7 +1335,8 @@ defmodule MosaIdeWeb.EditorLive do
        |> assign(:build_status, :idle)
        |> assign(:build_result, nil)
        |> assign(:build_error, "ビルドの実行を中断しました。")
-       |> assign(:pending_build_artifact_token, nil)}
+       |> assign(:pending_build_artifact_token, nil)
+       |> clear_diagnostics_for_source(:build)}
     else
       {:noreply, socket}
     end
@@ -1696,7 +1354,8 @@ defmodule MosaIdeWeb.EditorLive do
        |> assign(:build_status, :idle)
        |> assign(:build_result, nil)
        |> assign(:build_error, nil)
-       |> assign(:pending_build_artifact_token, nil)}
+       |> assign(:pending_build_artifact_token, nil)
+       |> clear_diagnostics_for_source(:build)}
     end
   end
 
@@ -1723,6 +1382,7 @@ defmodule MosaIdeWeb.EditorLive do
       |> stream(:outputs, [], reset: true)
       |> assign(:has_outputs?, false)
       |> assign(:running_query, nil)
+      |> clear_diagnostics()
 
     socket =
       if is_pid(socket.assigns.session_pid) do
@@ -1779,14 +1439,27 @@ defmodule MosaIdeWeb.EditorLive do
               "[読み込み出力]\n#{consult_output}\n\n#{query_output}"
             end
 
-          append_output(socket, %{kind: :info, query: query_label, body: body})
+          socket
+          |> append_output(%{kind: :info, query: query_label, body: body})
+          |> clear_diagnostics(:run_seq)
 
-        {:error, reason} ->
-          append_output(socket, %{
+        {:error, {:consult_failed, message} = reason} ->
+          socket
+          |> append_output(%{
             kind: :error,
             query: query_label,
             body: format_execution_error(reason)
           })
+          |> push_diagnostics(DiagnosticParser.parse_consult(message), :run_seq)
+
+        {:error, reason} ->
+          socket
+          |> append_output(%{
+            kind: :error,
+            query: query_label,
+            body: format_execution_error(reason)
+          })
+          |> clear_diagnostics(:run_seq)
       end
 
     {:noreply,
@@ -1809,7 +1482,8 @@ defmodule MosaIdeWeb.EditorLive do
          body: "クエリの実行中に予期しないエラーが発生しました。"
        })
        |> assign(:status, next_status)
-       |> assign(:running_query, nil)}
+       |> assign(:running_query, nil)
+       |> clear_diagnostics_for_source(:consult, :run_seq)}
     else
       {:noreply, socket}
     end
@@ -1848,12 +1522,14 @@ defmodule MosaIdeWeb.EditorLive do
           |> assign(:test_status, ui_result.status)
           |> assign(:test_result, ui_result)
           |> assign(:test_error, nil)
+          |> push_diagnostics(DiagnosticParser.parse_test_result(test_result), :test_run_seq)
 
         {:error, reason} ->
           socket
           |> assign(:test_status, :error)
           |> assign(:test_result, nil)
           |> assign(:test_error, format_test_error(reason))
+          |> clear_diagnostics_for_source(:test, :test_run_seq)
       end
 
     {:noreply, socket}
@@ -1867,7 +1543,8 @@ defmodule MosaIdeWeb.EditorLive do
        socket
        |> assign(:test_status, :error)
        |> assign(:test_result, nil)
-       |> assign(:test_error, "テストの実行中に予期しないエラーが発生しました。")}
+       |> assign(:test_error, "テストの実行中に予期しないエラーが発生しました。")
+       |> clear_diagnostics_for_source(:test, :test_run_seq)}
     else
       {:noreply, socket}
     end
@@ -1891,15 +1568,35 @@ defmodule MosaIdeWeb.EditorLive do
         {:ok, {seq, op, {:ok, step_result}}},
         %{assigns: %{debug_run_seq: seq}} = socket
       ) do
-    {:noreply, apply_debug_step_result(socket, op, step_result)}
+    socket = apply_debug_step_result(socket, op, step_result)
+    socket = if op == :start, do: clear_diagnostics(socket, :debug_run_seq), else: socket
+    {:noreply, socket}
   end
 
   def handle_async(
         :run_debug,
-        {:ok, {seq, _op, {:error, reason}}},
+        {:ok, {seq, _op, {:error, {:consult_failed, message} = reason}}},
         %{assigns: %{debug_run_seq: seq}} = socket
       ) do
-    {:noreply, apply_debug_step_error(socket, reason)}
+    {:noreply,
+     socket
+     |> apply_debug_step_error(reason)
+     |> push_diagnostics(DiagnosticParser.parse_consult(message), :debug_run_seq)}
+  end
+
+  def handle_async(
+        :run_debug,
+        {:ok, {seq, op, {:error, reason}}},
+        %{assigns: %{debug_run_seq: seq}} = socket
+      ) do
+    socket = apply_debug_step_error(socket, reason)
+
+    socket =
+      if op == :start,
+        do: clear_diagnostics_for_source(socket, :consult, :debug_run_seq),
+        else: socket
+
+    {:noreply, socket}
   end
 
   def handle_async(:run_debug, {:exit, reason}, socket) do
@@ -1910,7 +1607,8 @@ defmodule MosaIdeWeb.EditorLive do
        socket
        |> assign(:debug_busy?, false)
        |> assign(:debug_phase, :error)
-       |> assign(:debug_error, "デバッグ処理中に予期しないエラーが発生しました。")}
+       |> assign(:debug_error, "デバッグ処理中に予期しないエラーが発生しました。")
+       |> clear_diagnostics_for_source(:consult, :debug_run_seq)}
     else
       {:noreply, socket}
     end
@@ -1965,6 +1663,7 @@ defmodule MosaIdeWeb.EditorLive do
           |> assign(:build_result, ui_result)
           |> assign(:build_error, nil)
           |> assign(:pending_build_artifact_token, nil)
+          |> push_diagnostics(DiagnosticParser.parse_build_result(build_result), :build_run_seq)
 
         {:error, reason} ->
           _ = maybe_delete_token(pending_token)
@@ -1974,6 +1673,7 @@ defmodule MosaIdeWeb.EditorLive do
           |> assign(:build_result, nil)
           |> assign(:build_error, format_build_error(reason))
           |> assign(:pending_build_artifact_token, nil)
+          |> clear_diagnostics_for_source(:build, :build_run_seq)
       end
 
     {:noreply, socket}
@@ -1989,7 +1689,8 @@ defmodule MosaIdeWeb.EditorLive do
        |> assign(:build_status, :error)
        |> assign(:build_result, nil)
        |> assign(:build_error, "ビルドの実行中に予期しないエラーが発生しました。")
-       |> assign(:pending_build_artifact_token, nil)}
+       |> assign(:pending_build_artifact_token, nil)
+       |> clear_diagnostics_for_source(:build, :build_run_seq)}
     else
       {:noreply, socket}
     end
@@ -2389,8 +2090,15 @@ defmodule MosaIdeWeb.EditorLive do
   # クエリ入力欄の最大文字数を返す
   defp max_query_length, do: @max_query_length
 
+  # コードサイズの最大バイト数を返す
+  defp max_code_bytes, do: @max_code_bytes
+
   # sessionStorage 退避用のキーを返す
   defp editor_storage_key, do: @editor_storage_key
+
+  defp find_sample_preset(preset_id) do
+    Enum.find(@sample_presets, &(&1.id == preset_id))
+  end
 
   # Monaco Editor の初期オプションを構築する
   defp editor_opts do
@@ -2410,15 +2118,6 @@ defmodule MosaIdeWeb.EditorLive do
       "snippetSuggestions" => "inline"
     })
   end
-
-  # ステータス表示用ラベルとバッジスタイルを返す
-  defp status_label(:idle), do: "待機中"
-  defp status_label(:running), do: "実行中..."
-  defp status_label(:error), do: "エラー"
-
-  defp status_badge_class(:idle), do: "badge-ghost"
-  defp status_badge_class(:running), do: "badge-info"
-  defp status_badge_class(:error), do: "badge-error"
 
   defp format_test_error(:not_found),
     do: "mosatest バイナリが見つかりません。環境変数 MOSATEST_BIN_PATH または MOSA_BIN_PATH、あるいは PATH を確認してください。"
@@ -2461,21 +2160,6 @@ defmodule MosaIdeWeb.EditorLive do
 
   defp format_test_error(other),
     do: "テストの実行エラーが発生しました: #{inspect(other)}"
-
-  defp test_status_label(:idle, _result), do: "未実行"
-  defp test_status_label(:running, _result), do: "実行中..."
-  defp test_status_label(:passed, _result), do: "合格"
-  defp test_status_label(:failed, %{failure_count: count}), do: "失敗 (#{count}件)"
-  defp test_status_label(:failed, _result), do: "失敗"
-  defp test_status_label(:no_tests, _result), do: "テストなし"
-  defp test_status_label(:error, _result), do: "エラー"
-
-  defp test_status_badge_class(:idle), do: "badge-ghost"
-  defp test_status_badge_class(:running), do: "badge-info"
-  defp test_status_badge_class(:passed), do: "badge-success"
-  defp test_status_badge_class(:failed), do: "badge-error"
-  defp test_status_badge_class(:no_tests), do: "badge-warning"
-  defp test_status_badge_class(:error), do: "badge-error"
 
   # デバッガ操作用ヘルパー群
   defp handle_validated_start_debug(expression, code, socket) do
@@ -2795,6 +2479,7 @@ defmodule MosaIdeWeb.EditorLive do
     if was_running? do
       socket
       |> cancel_async(:run_execution)
+      |> clear_diagnostics_for_source(:consult, :run_seq)
       |> update(:run_seq, &(&1 + 1))
       |> assign(:running_query, nil)
       |> append_output(%{kind: :error, query: running_query, body: error_message})
@@ -2823,6 +2508,7 @@ defmodule MosaIdeWeb.EditorLive do
     if was_busy? do
       socket
       |> cancel_async(:run_debug)
+      |> clear_diagnostics_for_source(:consult, :debug_run_seq)
       |> update(:debug_run_seq, &(&1 + 1))
     else
       socket
@@ -2830,28 +2516,6 @@ defmodule MosaIdeWeb.EditorLive do
   end
 
   defp max_trace_entries, do: @max_trace_entries
-
-  defp debug_status_label(_phase, true), do: "実行中..."
-  defp debug_status_label(:idle, false), do: "待機中"
-  defp debug_status_label(:paused, false), do: "一時停止"
-  defp debug_status_label(:awaiting_choice, false), do: "次解待機"
-  defp debug_status_label(:completed, false), do: "完了"
-  defp debug_status_label(:aborted, false), do: "中断"
-  defp debug_status_label(:error, false), do: "エラー"
-
-  defp debug_badge_class(_phase, true), do: "badge-info"
-  defp debug_badge_class(:idle, false), do: "badge-ghost"
-  defp debug_badge_class(:paused, false), do: "badge-warning"
-  defp debug_badge_class(:awaiting_choice, false), do: "badge-info"
-  defp debug_badge_class(:completed, false), do: "badge-success"
-  defp debug_badge_class(:aborted, false), do: "badge-warning"
-  defp debug_badge_class(:error, false), do: "badge-error"
-
-  defp debug_port_badge_class(:call), do: "badge-info"
-  defp debug_port_badge_class(:exit), do: "badge-success"
-  defp debug_port_badge_class(:redo), do: "badge-warning"
-  defp debug_port_badge_class(:fail), do: "badge-error"
-  defp debug_port_badge_class(:exception), do: "badge-error"
 
   defp format_debug_error(:invalid_command),
     do: "不正なデバッグコマンドを受信しました。"
@@ -3118,7 +2782,8 @@ defmodule MosaIdeWeb.EditorLive do
     do: "出力ファイル名（-o）が不正です。1〜64文字の英数字・日本語（2文字目以降は . _ - 可）を指定してください。"
 
   defp format_build_error({:artifact_too_large, size, limit}),
-    do: "生成された実行ファイルのサイズが上限を超えています（#{format_byte_size(size)} / 上限 #{format_byte_size(limit)}）。"
+    do:
+      "生成された実行ファイルのサイズが上限を超えています（#{EditorComponents.format_byte_size(size)} / 上限 #{EditorComponents.format_byte_size(limit)}）。"
 
   defp format_build_error(:artifact_missing),
     do: "ビルドは終了しましたが、生成された実行ファイルを確認できませんでした。"
@@ -3147,34 +2812,63 @@ defmodule MosaIdeWeb.EditorLive do
   defp format_build_error(other),
     do: "ビルドの実行エラーが発生しました: #{inspect(other)}"
 
-  defp build_tab_badge_status(status, error) when status != :running and not is_nil(error),
-    do: :error
-
-  defp build_tab_badge_status(status, _error), do: status
-
-  defp build_status_label(:idle, _result), do: "未実行"
-  defp build_status_label(:running, _result), do: "ビルド中..."
-  defp build_status_label(:succeeded, _result), do: "成功"
-
-  defp build_status_label(:failed, %{diagnostic_count: count}) when count > 0,
-    do: "失敗 (#{count}件)"
-
-  defp build_status_label(:failed, _result), do: "失敗"
-  defp build_status_label(:error, _result), do: "エラー"
-
-  defp build_status_badge_class(:idle), do: "badge-ghost"
-  defp build_status_badge_class(:running), do: "badge-info"
-  defp build_status_badge_class(:succeeded), do: "badge-success"
-  defp build_status_badge_class(:failed), do: "badge-error"
-  defp build_status_badge_class(:error), do: "badge-error"
-
-  defp format_byte_size(bytes) when is_integer(bytes) and bytes < 1024, do: "#{bytes} B"
-
-  defp format_byte_size(bytes) when is_integer(bytes) and bytes < 1_048_576 do
-    "#{:erlang.float_to_binary(bytes / 1024, decimals: 1)} KB"
+  # 診断マーカー（prolog:diagnostics / prolog:reveal_line）連携ヘルパー
+  # 編集前の実行も結果パネルと成果物を更新する。診断の表示・消去だけを抑止する。
+  defp invalidate_running_diagnostics(socket) do
+    runs = Map.take(socket.assigns, [:run_seq, :test_run_seq, :debug_run_seq, :build_run_seq])
+    assign(socket, :invalidated_runs, runs)
   end
 
-  defp format_byte_size(bytes) when is_integer(bytes) do
-    "#{:erlang.float_to_binary(bytes / 1_048_576, decimals: 2)} MB"
+  defp push_diagnostics(socket, diagnostics, run_key) do
+    if run_key && get_in(socket.assigns, [:invalidated_runs, run_key]) == socket.assigns[run_key] do
+      socket
+    else
+      markers = DiagnosticParser.to_monaco_markers(diagnostics)
+
+      socket
+      |> assign(:diagnostics, diagnostics)
+      |> push_event("prolog:diagnostics", %{markers: markers})
+    end
   end
+
+  defp clear_diagnostics(socket, run_key \\ nil) do
+    push_diagnostics(socket, [], run_key)
+  end
+
+  defp clear_diagnostics_for_source(socket, source, run_key \\ nil) do
+    diagnostics = socket.assigns[:diagnostics] || []
+
+    if Enum.any?(diagnostics, &(&1.source == source)) do
+      clear_diagnostics(socket, run_key)
+    else
+      socket
+    end
+  end
+
+  defp parse_reveal_position(params) when is_map(params) do
+    with {:ok, line} <- parse_clamped_pos_int(Map.get(params, "line"), 1_000_000),
+         {:ok, column} <-
+           parse_optional_clamped_pos_int(Map.get(params, "column"), 1, 100_000) do
+      {:ok, line, column}
+    end
+  end
+
+  defp parse_clamped_pos_int(val, max_val) when is_integer(val) and val >= 1 do
+    {:ok, min(val, max_val)}
+  end
+
+  defp parse_clamped_pos_int(val, max_val) when is_binary(val) do
+    case Integer.parse(String.trim(val)) do
+      {num, ""} when num >= 1 -> {:ok, min(num, max_val)}
+      _invalid -> :error
+    end
+  end
+
+  defp parse_clamped_pos_int(_invalid, _max_val), do: :error
+
+  defp parse_optional_clamped_pos_int(nil, default, _max_val), do: {:ok, default}
+  defp parse_optional_clamped_pos_int("", default, _max_val), do: {:ok, default}
+
+  defp parse_optional_clamped_pos_int(val, _default, max_val),
+    do: parse_clamped_pos_int(val, max_val)
 end

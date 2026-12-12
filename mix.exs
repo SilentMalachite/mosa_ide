@@ -10,6 +10,7 @@ defmodule MosaIde.MixProject do
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
       deps: deps(),
+      releases: releases(),
       compilers: [:phoenix_live_view] ++ Mix.compilers(),
       listeners: [Phoenix.CodeReloader]
     ]
@@ -27,7 +28,10 @@ defmodule MosaIde.MixProject do
 
   def cli do
     [
-      preferred_envs: [precommit: :test]
+      preferred_envs: [
+        precommit: :test,
+        "release.local": :prod
+      ]
     ]
   end
 
@@ -86,11 +90,28 @@ defmodule MosaIde.MixProject do
       "assets.setup": ["tailwind.install --if-missing", "esbuild.install --if-missing"],
       "assets.build": ["compile", "tailwind mosa_ide", "esbuild mosa_ide"],
       "assets.deploy": [
+        "compile",
         "tailwind mosa_ide --minify",
         "esbuild mosa_ide --minify",
         "phx.digest"
       ],
+      "release.local": [
+        "compile --warnings-as-errors",
+        "assets.setup",
+        "assets.deploy",
+        "release --overwrite"
+      ],
       precommit: ["compile --warnings-as-errors", "deps.unlock --unused", "format", "test"]
+    ]
+  end
+
+  # ローカル環境向け自己完結型リリースの構成定義
+  defp releases do
+    [
+      mosa_ide: [
+        include_executables_for: [:unix],
+        applications: [runtime_tools: :permanent]
+      ]
     ]
   end
 end

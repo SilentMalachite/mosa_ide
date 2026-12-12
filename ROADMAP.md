@@ -105,17 +105,19 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
 ## Step 6: IDE体験の深化と保守・品質基盤の強化
 **目的**: 品質検証の自動化と LiveView コンポーネント分割によって保守基盤を整えたうえで、Monaco 言語支援（ホバー・定義ジャンプ・診断マーカー）とエディタ操作性・ファイル入出力を段階的に強化する（各サブステップは最大 3 ファイル以内）。
 
-- [ ] **品質基盤の整備（CI 導入 ＆ EditorLive 分割）**
-  - Step 6-1a: `.github/workflows/ci.yml` / `README.md` / `README.ja.md`（最小権限 GitHub Actions CI ワークフロー導入と検証手順同期）
-  - Step 6-1b: `lib/mosa_ide_web/live/editor_components.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `ROADMAP.md`（ヘッダ・出力・テスト・デバッガ各パネルの Function Component 分離）
-  - Step 6-1c: `lib/mosa_ide_web/live/editor_components.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（ビルドパネル・共通ヘルパー分離と不変条件テスト補強）
-- [ ] **Monaco 言語機能の第 2 弾（ホバー・定義ジャンプ・診断マーカー）**
-  - Step 6-2a: `assets/js/prolog_language_features.js` / `assets/js/prolog_completion.js`（または `assets/js/app.js`） / `test/js/prolog_language_features_test.mjs`（辞書キャッシュ・`WeakMap` 共有による `HoverProvider`・`DefinitionProvider`・多重登録防止と JS 単体テスト）
-  - Step 6-2b: `lib/mosa_ide/diagnostic_parser.ex` / `test/mosa_ide/diagnostic_parser_test.exs`（`consult`・`mosatest`・`mosac` 出力からの `main.pl` 行・列・重要度パース）
-  - Step 6-2c: `lib/mosa_ide_web/live/editor_live.ex` / `assets/js/prolog_language_features.js` / `test/mosa_ide_web/live/editor_live_test.exs`（`prolog:diagnostics` / `prolog:reveal_line` による Monaco 波線マーカー・エラー行ジャンプ・編集／成功／リセット時自動クリア）
-- [ ] **エディタ操作性 ＆ ファイル入出力の強化**
-  - Step 6-3a: `assets/js/editor_shortcuts.js` / `lib/mosa_ide_web/live/editor_live.ex`（または `assets/js/app.js`） / `test/js/editor_shortcuts_test.mjs`（`Cmd/Ctrl+Enter` 即時実行・IME 誤送信抑止・クエリ履歴 `↑`/`↓` の `sessionStorage` 保持）
-  - Step 6-3b: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs` / `ROADMAP.md`（クライアント側 File API による `.pl` 読み込み［256 KiB・UTF-8 検証］・`.pl` ダウンロード保存・サンプルプリセット切替）
+- [x] **品質基盤の整備（CI 導入 ＆ EditorLive 分割）**
+  - [x] Step 6-1a: `.github/workflows/ci.yml` / `README.md` / `README.ja.md`（最小権限 GitHub Actions CI ワークフロー導入と検証手順同期）
+  - [x] Step 6-1b: `lib/mosa_ide_web/live/editor_components.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `ROADMAP.md`（ヘッダ・出力・テスト・デバッガ各パネルの Function Component 分離）
+  - [x] Step 6-1c: `lib/mosa_ide_web/live/editor_components.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（ビルドパネル・共通ヘルパー分離と不変条件テスト補強）
+- [x] **Monaco 言語機能の第 2 弾（ホバー・定義ジャンプ・診断マーカー）**
+  - [x] Step 6-2a: `assets/js/prolog_language_features.js` / `assets/js/prolog_completion.js` / `test/js/prolog_language_features_test.mjs`（辞書キャッシュ・`WeakMap` 共有による `HoverProvider`・`DefinitionProvider`・多重登録防止と JS 単体テスト）
+  - [x] Step 6-2b: `lib/mosa_ide/diagnostic_parser.ex` / `test/mosa_ide/diagnostic_parser_test.exs`（`consult`・`mosatest`・`mosac` 出力からの `main.pl` 行・列・重要度パース）
+  - [x] Step 6-2c: `lib/mosa_ide_web/live/editor_live.ex` / `assets/js/prolog_language_features.js` / `test/mosa_ide_web/live/editor_live_test.exs`（`prolog:diagnostics` / `prolog:reveal_line` による Monaco 波線マーカー・エラー行ジャンプ・編集／成功／リセット時自動クリア）
+  - レビュー対応: CI の `--force` 警告検証とキャッシュキー強化、`EditorComponents.diagnostics_bar/1` 分離と警告配色、`EditorLive` 全タブのクリア・中断・エラー時診断消去、`prolog_language_features.js` / `prolog_completion.js` の隣接演算子ホバー優先順位・UTF-16 サロゲートペア境界保護・日本語境界判定・非同期マウント前診断保持、`DiagnosticParser` / `ProcessHelper` のツール名・全角コロン・列範囲整合、JS／LiveView 回帰テストおよび `README` 同期
+- [x] **エディタ操作性 ＆ ファイル入出力の強化**
+  - [x] Step 6-3a: `assets/js/editor_shortcuts.js` / `assets/js/app.js` / `test/js/editor_shortcuts_test.mjs`（`Cmd/Ctrl+Enter` 即時実行・IME 誤送信抑止・クエリ履歴 `↑`/`↓` の `sessionStorage` 保持）
+  - [x] Step 6-3b: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs` / `ROADMAP.md`（クライアント側 File API による `.pl` 読み込み［256 KiB・UTF-8 検証］・`.pl` ダウンロード保存・サンプルプリセット切替）
+  - レビュー対応: `prolog_language_features.js` の適用済み診断マーカー消費と `onDidDispose` 解放（画面遷移・再マウント時の古い波線マーカー復活防止）、`editor_shortcuts.js` の破棄済みエディタ参照保護（初期コード空文字上書き防止）、`EditorLive`（`.PrologEditorPersistence`）の直接編集開始時 1 回限定 `clear_editor_diagnostics` 通知と非 `Element` クリックターゲット保護、JS 回帰テストおよび `README` / `CONTRIBUTING.md` / PR テンプレート同期
   - 備考（発展・任意）: 複数 `.pl` ファイル仮想ワークスペースは Step 6-3b 完了後に要否を判断
 - **完了条件**
   - `mix format --check-formatted`、`mix compile --warnings-as-errors`、`mix test`、および `node --test test/js/*.mjs` が全件パスすること。
@@ -125,11 +127,11 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
 ## Step 7: ローカル環境向けリリース対応（`mix release`）
 **目的**: Elixir / Phoenix の開発ツールチェーン（`mix phx.server`）を使わずに、ローカル環境へ自己完結型バイナリ群としてビルド・起動できる `mix release` 構成を整備する（各サブステップは最大 3 ファイル以内）。
 
-- [ ] **リリース構成とローカル起動設定の最適化**
-  - Step 7-1a: `mix.exs` / `config/runtime.exs` / `test/mosa_ide/release_config_test.exs`（`releases` 定義とローカルリリース向けビルドエイリアス追加、`prod` ローカル起動時の `SECRET_KEY_BASE` 扱い・`PORT` / `PHX_SERVER` 既定値・ループバック限定バインド `127.0.0.1` 維持の検証）
-  - Step 7-1b: `rel/overlays/bin/server` / `rel/env.sh.eex`（必要時） / `config/prod.exs`（`mix phx.gen.release` 相当のローカル起動ラッパー `bin/server`・静的アセット `mix assets.deploy` 連携・`MOSA_BIN_PATH` / `MOSA_LIB` 引き継ぎ整備）
-- [ ] **ローカルリリース起動検証とドキュメント整備**
-  - Step 7-2: `README.md` / `README.ja.md` / `ROADMAP.md`（`MIX_ENV=prod mix assets.deploy && MIX_ENV=prod mix release` のビルド手順、`bin/server` でのローカル起動・停止手順、環境変数一覧とセキュリティ前提の追記、ロードマップ完了更新）
+- [x] **リリース構成とローカル起動設定の最適化**
+  - [x] Step 7-1a: `mix.exs` / `config/runtime.exs` / `test/mosa_ide/release_config_test.exs`（`releases` 定義、`assets.deploy` の `compile` 先行化、`release.local` エイリアス追加、`prod` ローカル起動時の `SECRET_KEY_BASE` 一時鍵自動生成／64B 検証・`PORT` / `PHX_SERVER` / `PHX_HOST` 検証・ループバック限定バインド `127.0.0.1` 維持の単体テスト）
+  - [x] Step 7-1b: `rel/overlays/bin/server` / `rel/env.sh.eex` / `config/prod.exs`（呼び出し元 `$PWD` を維持するローカル起動ラッパー `bin/server`・`RELEASE_DISTRIBUTION=none` / `ERL_EPMD_ADDRESS=127.0.0.1` 設定・`prod` ループバック／オリジン既定補強と `mix release` 実ビルド／起動検証）
+- [x] **ローカルリリース起動検証とドキュメント整備**
+  - [x] Step 7-2: `README.md` / `README.ja.md` / `ROADMAP.md`（`MIX_ENV=prod mix assets.deploy && MIX_ENV=prod mix release` および `mix release.local` のビルド手順、`bin/server` でのローカル起動・停止手順、環境変数一覧とセキュリティ前提の追記、ロードマップ完了更新）
 - **完了条件**
   - `MIX_ENV=prod mix assets.deploy && MIX_ENV=prod mix release` でリリース成果物が生成でき、ローカルの `127.0.0.1` 上で `bin/server` から起動してエディタ表示・クエリ実行・補完が動作すること。
   - `mix format --check-formatted`、`mix compile --warnings-as-errors`、`mix test`、および `node --test test/js/*.mjs` が全件パスすること。

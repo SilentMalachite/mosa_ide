@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+# シンボリックリンク経由の起動でもリリース配下の bin/mosa_ide を解決しつつ、
+# 呼び出し元の作業ディレクトリ（$PWD）を維持して相対パスの MOSA_BIN_PATH / MOSA_LIB を保護する
+SELF="$0"
+HOPS=0
+while [ -L "$SELF" ] && [ "$HOPS" -lt 32 ]; do
+  TARGET="$(readlink "$SELF")"
+  case "$TARGET" in
+    /*) SELF="$TARGET" ;;
+    *) SELF="$(dirname -- "$SELF")/$TARGET" ;;
+  esac
+  HOPS=$((HOPS + 1))
+done
+
+SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "$SELF")" && pwd)"
+PHX_SERVER=true exec "$SCRIPT_DIR/mosa_ide" start

@@ -5,6 +5,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
   import Phoenix.LiveViewTest
 
   alias MosaIde.{BuildArtifactStore, DebugSession, Session}
+  alias MosaIdeWeb.EditorComponents
 
   describe "エディタ画面の初期表示とマウント" do
     test "GET ~p\"/editor\" で HTTP 200 と lang=\"ja\" を返し、LiveView をマウントできること", %{
@@ -2570,6 +2571,941 @@ defmodule MosaIdeWeb.EditorLiveTest do
       assert payload["source"] == "static"
       assert is_list(payload["items"])
       assert length(payload["items"]) == length(MosaIde.CompletionCatalog.static_entries())
+    end
+  end
+
+  describe "EditorComponents の状態別描画と不変条件" do
+    test "ide_header/1 が各セッション状態に応じたラベルとバッジクラスを描画すること" do
+      for {status, expected_label, expected_class} <- [
+            {:idle, "待機中", "badge-ghost"},
+            {:running, "実行中...", "badge-info"},
+            {:error, "エラー", "badge-error"}
+          ] do
+        html = render_component(&EditorComponents.ide_header/1, status: status)
+        doc = LazyHTML.from_fragment(html)
+        badge = LazyHTML.query(doc, "#session-status-badge")
+
+        assert LazyHTML.text(badge) =~ expected_label
+        assert hd(LazyHTML.attribute(badge, "class")) =~ expected_class
+      end
+    end
+
+    test "diagnostics_bar/1 が空時に非表示となり、エラー含有時と警告のみ時で配色を切り替え 5 件超を省略表示すること" do
+      assert render_component(&EditorComponents.diagnostics_bar/1, diagnostics: [])
+             |> String.trim() ==
+               ""
+
+      warning_only_html =
+        render_component(&EditorComponents.diagnostics_bar/1,
+          diagnostics: [
+            %{source: :consult, severity: :warning, line: 4, column: nil, message: "未使用変数 X"}
+          ]
+        )
+
+      warning_doc = LazyHTML.from_fragment(warning_only_html)
+      warning_bar = LazyHTML.query(warning_doc, "#editor-diagnostics-bar")
+      assert hd(LazyHTML.attribute(warning_bar, "class")) =~ "bg-warning/10"
+      assert LazyHTML.text(LazyHTML.query(warning_doc, "#reveal-diagnostic-1")) =~ "4行目へ移動"
+
+      many_diags =
+        for idx <- 1..6 do
+          %{
+            source: :build,
+            severity: if(idx == 1, do: :error, else: :warning),
+            line: idx,
+            column: 2,
+            message: "diag #{idx}"
+          }
+        end
+
+      error_html = render_component(&EditorComponents.diagnostics_bar/1, diagnostics: many_diags)
+      error_doc = LazyHTML.from_fragment(error_html)
+      error_bar = LazyHTML.query(error_doc, "#editor-diagnostics-bar")
+      assert hd(LazyHTML.attribute(error_bar, "class")) =~ "bg-error/10"
+      assert error_html =~ "診断メッセージ（6件）"
+      assert error_html =~ "先頭 5 件を表示中"
+      assert Enum.count(LazyHTML.query(error_doc, "#reveal-diagnostic-5")) == 1
+      assert Enum.count(LazyHTML.query(error_doc, "#reveal-diagnostic-6")) == 0
+    end
+
+    test "results_tab_bar/1 がタブ選択状態・各タブバッジ・クリアボタン無効化・フック契約を維持すること" do
+      test_form = Phoenix.Component.to_form(%{}, as: :test_run)
+
+      html =
+        render_component(&EditorComponents.results_tab_bar/1,
+          active_tab: :build,
+          test_form: test_form,
+          initial_code: "parent(a, b).",
+          test_status: :failed,
+          test_result: %{failure_count: 2},
+          debug_phase: :paused,
+          debug_busy?: false,
+          build_status: :succeeded,
+          build_result: %{status: :succeeded},
+          build_error: "送信前エラー",
+          tablist_hook: "MosaIdeWeb.EditorLive.ResultsTabList"
+        )
+
+      doc = LazyHTML.from_fragment(html)
+
+      assert LazyHTML.attribute(LazyHTML.query(doc, "#results-tablist"), "phx-hook") == [
+               "MosaIdeWeb.EditorLive.ResultsTabList"
+             ]
+
+      assert LazyHTML.attribute(LazyHTML.query(doc, "#tab-build"), "aria-selected") == ["true"]
+      assert LazyHTML.attribute(LazyHTML.query(doc, "#tab-build"), "tabindex") == ["0"]
+      assert LazyHTML.attribute(LazyHTML.query(doc, "#tab-output"), "aria-selected") == ["false"]
+      assert LazyHTML.attribute(LazyHTML.query(doc, "#tab-output"), "tabindex") == ["-1"]
+
+      assert LazyHTML.text(LazyHTML.query(doc, "#test-tab-badge")) =~ "失敗 (2件)"
+      assert LazyHTML.text(LazyHTML.query(doc, "#debug-tab-badge")) =~ "一時停止"
+
+      # ビルド成功済みでも build_error がある場合はエラーバッジを優先表示すること
+      build_badge = LazyHTML.query(doc, "#build-tab-badge")
+      assert LazyHTML.text(build_badge) =~ "エラー"
+      assert hd(LazyHTML.attribute(build_badge, "class")) =~ "badge-error"
+
+      assert Enum.count(LazyHTML.query(doc, "#clear-build-button")) == 1
+      assert Enum.count(LazyHTML.query(doc, "#clear-output-button")) == 0
+      assert Enum.count(LazyHTML.query(doc, "#clear-test-results-button")) == 0
+      assert Enum.count(LazyHTML.query(doc, "#clear-debug-button")) == 0
+
+      # デバッグ一時停止中はクリアボタンが無効化されること
+      debug_html =
+        render_component(&EditorComponents.results_tab_bar/1,
+          active_tab: :debug,
+          test_form: test_form,
+          initial_code: "",
+          test_status: :running,
+          test_result: nil,
+          debug_phase: :awaiting_choice,
+          debug_busy?: false,
+          build_status: :idle,
+          build_result: nil,
+          build_error: nil,
+          tablist_hook: "MosaIdeWeb.EditorLive.ResultsTabList"
+        )
+
+      debug_doc = LazyHTML.from_fragment(debug_html)
+      assert Enum.count(LazyHTML.query(debug_doc, "#cancel-tests-button")) == 1
+
+      assert LazyHTML.attribute(LazyHTML.query(debug_doc, "#clear-debug-button"), "disabled") == [
+               ""
+             ]
+    end
+
+    test "test_panel/1 が idle / running / failed / no_tests / error の各状態を正しく描画すること" do
+      failed_html =
+        render_component(&EditorComponents.test_panel/1,
+          active_tab: :tests,
+          test_status: :failed,
+          test_result: %{
+            status: :failed,
+            summary: "1 passed, 1 failed",
+            duration_ms: 42,
+            failure_count: 1,
+            failures: [%{index: 1, file: "main.pl", detail: "expected true, got fail"}],
+            stdout: "hello from stdout",
+            unmatched_stderr: "warning line"
+          },
+          test_error: nil
+        )
+
+      failed_doc = LazyHTML.from_fragment(failed_html)
+      assert LazyHTML.attribute(LazyHTML.query(failed_doc, "#test-runner-panel"), "hidden") == []
+      assert LazyHTML.text(LazyHTML.query(failed_doc, "#test-result-status-badge")) =~ "失敗 (1件)"
+
+      assert LazyHTML.text(LazyHTML.query(failed_doc, "#test-failure-entry-1")) =~
+               "expected true, got fail"
+
+      assert LazyHTML.text(LazyHTML.query(failed_doc, "#test-stdout-body")) =~ "hello from stdout"
+      assert LazyHTML.text(LazyHTML.query(failed_doc, "#test-stderr-body")) =~ "warning line"
+
+      no_tests_html =
+        render_component(&EditorComponents.test_panel/1,
+          active_tab: :tests,
+          test_status: :no_tests,
+          test_result: %{
+            status: :no_tests,
+            summary: "テストが見つかりません",
+            duration_ms: 5,
+            failure_count: 0,
+            failures: [],
+            stdout: "",
+            unmatched_stderr: ""
+          },
+          test_error: nil
+        )
+
+      no_tests_doc = LazyHTML.from_fragment(no_tests_html)
+      assert Enum.count(LazyHTML.query(no_tests_doc, "#test-no-tests-guide")) == 1
+      assert LazyHTML.text(LazyHTML.query(no_tests_doc, "#test-result-status-badge")) =~ "テストなし"
+
+      running_html =
+        render_component(&EditorComponents.test_panel/1,
+          active_tab: :tests,
+          test_status: :running,
+          test_result: nil,
+          test_error: "前回の警告"
+        )
+
+      running_doc = LazyHTML.from_fragment(running_html)
+
+      assert LazyHTML.attribute(LazyHTML.query(running_doc, "#test-runner-panel"), "aria-busy") ==
+               ["true"]
+
+      assert Enum.count(LazyHTML.query(running_doc, "#test-running-indicator")) == 1
+      assert LazyHTML.text(LazyHTML.query(running_doc, "#test-error-alert")) =~ "前回の警告"
+    end
+
+    test "debugger_panel/1 が一時停止・選択点待機・トレース上限超過・ゴールスタックを正しく描画すること" do
+      paused_html =
+        render_component(&EditorComponents.debugger_panel/1,
+          active_tab: :debug,
+          debug_phase: :paused,
+          debug_busy?: false,
+          debug_query: "grandparent(alice, Who).",
+          debug_entries: [
+            %{step: 200, port: :call, depth: 1, goal: "grandparent(alice, _0)", leashed?: true},
+            %{step: 201, port: :exit, depth: 2, goal: "parent(alice, bob)", leashed?: true}
+          ],
+          debug_total_steps: 201,
+          debug_goal_stack: [%{depth: 1, goal: "grandparent(alice, _0)"}],
+          debug_output_lines: ["Who = charlie."],
+          debug_error: nil,
+          max_trace_entries: 200,
+          panel_hook: "MosaIdeWeb.EditorLive.DebugAutoScroll"
+        )
+
+      paused_doc = LazyHTML.from_fragment(paused_html)
+
+      assert LazyHTML.attribute(LazyHTML.query(paused_doc, "#debug-panel"), "phx-hook") == [
+               "MosaIdeWeb.EditorLive.DebugAutoScroll"
+             ]
+
+      assert Enum.count(LazyHTML.query(paused_doc, "#debug-step-creep")) == 1
+      assert Enum.count(LazyHTML.query(paused_doc, "#debug-step-leap")) == 1
+      assert Enum.count(LazyHTML.query(paused_doc, "#debug-step-next-solution")) == 0
+      assert Enum.count(LazyHTML.query(paused_doc, "#debug-goal-stack")) == 1
+
+      assert LazyHTML.attribute(
+               LazyHTML.query(paused_doc, "#debug-trace-entry-201"),
+               "data-current"
+             ) == ["true"]
+
+      assert LazyHTML.attribute(
+               LazyHTML.query(paused_doc, "#debug-trace-entry-200"),
+               "data-current"
+             ) == ["false"]
+
+      assert paused_html =~ "最新 200 件を表示中"
+      assert LazyHTML.text(LazyHTML.query(paused_doc, "#debug-output-body")) =~ "Who = charlie."
+
+      choice_html =
+        render_component(&EditorComponents.debugger_panel/1,
+          active_tab: :debug,
+          debug_phase: :awaiting_choice,
+          debug_busy?: false,
+          debug_query: "parent(X, Y).",
+          debug_entries: [],
+          debug_total_steps: 0,
+          debug_goal_stack: [],
+          debug_output_lines: [],
+          debug_error: nil,
+          max_trace_entries: 200,
+          panel_hook: "MosaIdeWeb.EditorLive.DebugAutoScroll"
+        )
+
+      choice_doc = LazyHTML.from_fragment(choice_html)
+      assert LazyHTML.text(LazyHTML.query(choice_doc, "#debug-status-badge")) =~ "次解待機"
+      assert Enum.count(LazyHTML.query(choice_doc, "#debug-step-next-solution")) == 1
+      assert Enum.count(LazyHTML.query(choice_doc, "#debug-step-accept-solution")) == 1
+      assert Enum.count(LazyHTML.query(choice_doc, "#debug-step-creep")) == 0
+    end
+
+    test "build_panel/1 が succeeded / failed / running の各状態と format_byte_size/1 を正しく描画すること" do
+      build_form =
+        Phoenix.Component.to_form(
+          %{
+            "output_name" => "二乗アプリ",
+            "interactive" => "true",
+            "debug" => "false",
+            "verbose" => "true"
+          },
+          as: :build
+        )
+
+      succeeded_html =
+        render_component(&EditorComponents.build_panel/1,
+          active_tab: :build,
+          build_form: build_form,
+          initial_code: "main :- nl.",
+          build_status: :succeeded,
+          build_result: %{
+            status: :succeeded,
+            summary: "ビルドに成功しました",
+            duration_ms: 1234,
+            output_name: "二乗アプリ",
+            artifact_token: "tok_abc123",
+            artifact_size: 2048,
+            artifact_sha256: String.duplicate("a", 64),
+            diagnostics: [],
+            diagnostic_count: 0,
+            stdout: "built ok",
+            unmatched_stderr: "linker info"
+          },
+          build_error: nil
+        )
+
+      succeeded_doc = LazyHTML.from_fragment(succeeded_html)
+      assert LazyHTML.attribute(LazyHTML.query(succeeded_doc, "#build-panel"), "hidden") == []
+
+      assert LazyHTML.attribute(
+               LazyHTML.query(succeeded_doc, "#build-option-interactive"),
+               "checked"
+             ) == [""]
+
+      assert LazyHTML.attribute(LazyHTML.query(succeeded_doc, "#build-option-debug"), "checked") ==
+               []
+
+      assert LazyHTML.attribute(LazyHTML.query(succeeded_doc, "#build-option-verbose"), "checked") ==
+               [""]
+
+      assert LazyHTML.text(LazyHTML.query(succeeded_doc, "#build-artifact-card")) =~ "2.0 KB"
+
+      assert LazyHTML.attribute(LazyHTML.query(succeeded_doc, "#download-artifact-link"), "href") ==
+               [
+                 "/builds/tok_abc123/download"
+               ]
+
+      assert hd(
+               LazyHTML.attribute(LazyHTML.query(succeeded_doc, "#build-stderr-section"), "class")
+             ) =~
+               "border-base-300"
+
+      failed_html =
+        render_component(&EditorComponents.build_panel/1,
+          active_tab: :build,
+          build_form: build_form,
+          initial_code: "bad(",
+          build_status: :failed,
+          build_result: %{
+            status: :failed,
+            summary: "コンパイルエラー",
+            duration_ms: 88,
+            output_name: "main",
+            artifact_token: nil,
+            artifact_size: nil,
+            artifact_sha256: nil,
+            diagnostics: [%{index: 1, file: "main.pl", detail: "syntax error at line 1"}],
+            diagnostic_count: 1,
+            stdout: "",
+            unmatched_stderr: "compile failed"
+          },
+          build_error: nil
+        )
+
+      failed_doc = LazyHTML.from_fragment(failed_html)
+      assert LazyHTML.text(LazyHTML.query(failed_doc, "#build-result-status-badge")) =~ "失敗 (1件)"
+      assert Enum.count(LazyHTML.query(failed_doc, "#build-artifact-card")) == 0
+
+      assert LazyHTML.text(LazyHTML.query(failed_doc, "#build-diagnostic-entry-1")) =~
+               "syntax error at line 1"
+
+      assert hd(LazyHTML.attribute(LazyHTML.query(failed_doc, "#build-stderr-section"), "class")) =~
+               "text-error"
+
+      running_html =
+        render_component(&EditorComponents.build_panel/1,
+          active_tab: :build,
+          build_form: build_form,
+          initial_code: "",
+          build_status: :running,
+          build_result: nil,
+          build_error: nil
+        )
+
+      running_doc = LazyHTML.from_fragment(running_html)
+
+      assert LazyHTML.attribute(LazyHTML.query(running_doc, "#run-build-button"), "disabled") == [
+               ""
+             ]
+
+      assert Enum.count(LazyHTML.query(running_doc, "#cancel-build-button")) == 1
+      assert Enum.count(LazyHTML.query(running_doc, "#build-running-indicator")) == 1
+
+      assert EditorComponents.format_byte_size(0) == "0 B"
+      assert EditorComponents.format_byte_size(1023) == "1023 B"
+      assert EditorComponents.format_byte_size(1024) == "1.0 KB"
+      assert EditorComponents.format_byte_size(1_048_576) == "1.00 MB"
+    end
+  end
+
+  describe "診断マーカー連携（prolog:diagnostics / prolog:reveal_line）" do
+    test "reset_session で空マーカーを push_event し、reveal_diagnostic_line が行・列を安全検証して送信すること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      refute has_element?(view, "#editor-diagnostics-bar")
+
+      # reset_session で必ずマーカークリアイベントが送信されること
+      view
+      |> element("#reset-session-button")
+      |> render_click()
+
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+
+      # 正常な行・列指定では prolog:reveal_line が発火すること
+      render_click(view, "reveal_diagnostic_line", %{"line" => "5", "column" => "12"})
+      assert_push_event(view, "prolog:reveal_line", %{line: 5, column: 12})
+
+      # 列未指定時は column: 1 へ補完されること
+      render_click(view, "reveal_diagnostic_line", %{"line" => "3"})
+      assert_push_event(view, "prolog:reveal_line", %{line: 3, column: 1})
+
+      # 不正値ではクラッシュせずイベントも送信されないこと
+      render_click(view, "reveal_diagnostic_line", %{"line" => "0", "column" => "1"})
+      render_click(view, "reveal_diagnostic_line", %{"line" => "abc"})
+      refute_push_event(view, "prolog:reveal_line", %{})
+    end
+
+    test "外部バイナリ非依存で全4タブのクリア・実行中断・非同期エラー時に古い診断状態が確実に消去されること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      inject_diag = fn tab_str, attrs ->
+        :sys.replace_state(view.pid, fn state ->
+          updated_socket =
+            Enum.reduce(attrs, state.socket, fn {key, val}, acc ->
+              Phoenix.Component.assign(acc, key, val)
+            end)
+
+          %{state | socket: updated_socket}
+        end)
+
+        render_click(view, "switch_tab", %{"tab" => tab_str})
+      end
+
+      # 1. デバッガタブの clear_debug で :consult 診断が消去されること
+      assert inject_diag.("debug", %{
+               debug_phase: :error,
+               debug_busy?: false,
+               debug_error: "読み込み失敗",
+               diagnostics: [
+                 %{
+                   source: :consult,
+                   severity: :error,
+                   line: 2,
+                   column: 5,
+                   end_column: nil,
+                   message: "err"
+                 }
+               ]
+             }) =~ "2:5へ移動"
+
+      assert has_element?(view, "#editor-diagnostics-bar")
+
+      view |> element("#clear-debug-button") |> render_click()
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      refute has_element?(view, "#editor-diagnostics-bar")
+
+      # 2. テスト実行中の cancel_tests で前回の :test 診断が消去されること
+      assert inject_diag.("tests", %{
+               test_status: :running,
+               diagnostics: [
+                 %{
+                   source: :test,
+                   severity: :error,
+                   line: 3,
+                   column: 1,
+                   end_column: nil,
+                   message: "test err"
+                 }
+               ]
+             }) =~ "3:1へ移動"
+
+      view |> element("#cancel-tests-button") |> render_click()
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      refute has_element?(view, "#editor-diagnostics-bar")
+
+      # 3. テスト結果の clear_test_results で :test 診断が消去されること
+      assert inject_diag.("tests", %{
+               test_status: :failed,
+               diagnostics: [
+                 %{
+                   source: :test,
+                   severity: :warning,
+                   line: 4,
+                   column: nil,
+                   end_column: nil,
+                   message: "warn"
+                 }
+               ]
+             }) =~ "4行目へ移動"
+
+      view |> element("#clear-test-results-button") |> render_click()
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      refute has_element?(view, "#editor-diagnostics-bar")
+
+      # 4. ビルド実行中の cancel_build で前回の :build 診断が消去されること
+      assert inject_diag.("build", %{
+               build_status: :running,
+               diagnostics: [
+                 %{
+                   source: :build,
+                   severity: :error,
+                   line: 6,
+                   column: 2,
+                   end_column: nil,
+                   message: "build err"
+                 }
+               ]
+             }) =~ "6:2へ移動"
+
+      view |> element("#cancel-build-button") |> render_click()
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      refute has_element?(view, "#editor-diagnostics-bar")
+
+      # 5. 出力タブの clear_output で他ソース（:build）の診断は誤って消さず、:consult 診断のみ消去すること
+      assert inject_diag.("output", %{
+               diagnostics: [
+                 %{
+                   source: :build,
+                   severity: :error,
+                   line: 7,
+                   column: 1,
+                   end_column: nil,
+                   message: "keep build"
+                 }
+               ]
+             }) =~ "7:1へ移動"
+
+      view |> element("#clear-output-button") |> render_click()
+      refute_push_event(view, "prolog:diagnostics", %{})
+      assert has_element?(view, "#editor-diagnostics-bar")
+
+      assert inject_diag.("output", %{
+               diagnostics: [
+                 %{
+                   source: :consult,
+                   severity: :error,
+                   line: 8,
+                   column: 1,
+                   end_column: nil,
+                   message: "consult err"
+                 }
+               ]
+             }) =~ "8:1へ移動"
+
+      view |> element("#clear-output-button") |> render_click()
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      refute has_element?(view, "#editor-diagnostics-bar")
+
+      # 6. 非同期タスクの {:error, _} / {:exit, _} 経路でも該当ソースの古い診断が消去されること
+      live_socket = :sys.get_state(view.pid).socket
+
+      socket_with_test_diag =
+        live_socket
+        |> Phoenix.Component.assign(:test_run_seq, 1)
+        |> Phoenix.Component.assign(:test_status, :running)
+        |> Phoenix.Component.assign(:diagnostics, [
+          %{source: :test, severity: :error, line: 2, column: 1, end_column: nil, message: "old"}
+        ])
+
+      {:noreply, cleared_test_err} =
+        MosaIdeWeb.EditorLive.handle_async(
+          :run_tests,
+          {:ok, {1, {:error, :timeout}}},
+          socket_with_test_diag
+        )
+
+      assert cleared_test_err.assigns.diagnostics == []
+
+      socket_with_build_diag =
+        live_socket
+        |> Phoenix.Component.assign(:build_run_seq, 1)
+        |> Phoenix.Component.assign(:build_status, :running)
+        |> Phoenix.Component.assign(:diagnostics, [
+          %{source: :build, severity: :error, line: 3, column: 1, end_column: nil, message: "old"}
+        ])
+
+      {:noreply, cleared_build_err} =
+        MosaIdeWeb.EditorLive.handle_async(
+          :run_build,
+          {:ok, {1, {:error, :timeout}}},
+          socket_with_build_diag
+        )
+
+      assert cleared_build_err.assigns.diagnostics == []
+
+      socket_with_debug_diag =
+        live_socket
+        |> Phoenix.Component.assign(:debug_run_seq, 1)
+        |> Phoenix.Component.assign(:debug_busy?, true)
+        |> Phoenix.Component.assign(:diagnostics, [
+          %{
+            source: :consult,
+            severity: :error,
+            line: 5,
+            column: 1,
+            end_column: nil,
+            message: "old"
+          }
+        ])
+
+      {:noreply, cleared_debug_err} =
+        MosaIdeWeb.EditorLive.handle_async(
+          :run_debug,
+          {:ok, {1, :start, {:error, :timeout}}},
+          socket_with_debug_diag
+        )
+
+      assert cleared_debug_err.assigns.diagnostics == []
+    end
+
+    test "編集・プリセット変更前の実行結果は各パネルに残し、現在の診断を上書きしない", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      socket =
+        :sys.get_state(view.pid).socket
+        |> Phoenix.Component.assign(
+          run_seq: 1,
+          test_run_seq: 2,
+          debug_run_seq: 3,
+          build_run_seq: 4,
+          status: :running,
+          test_status: :running,
+          debug_busy?: true,
+          build_status: :running
+        )
+
+      message = "main.pl:2:7: old error"
+      failed = {:error, {:consult_failed, message}}
+      tests = MosaIde.TestRunner.parse_output(1, "", message)
+      build = MosaIde.Builder.parse_output(1, "", message)
+
+      for {event, params} <- [
+            {"clear_editor_diagnostics", %{}},
+            {"load_preset", %{"preset" => "lists"}}
+          ] do
+        {:noreply, edited} = MosaIdeWeb.EditorLive.handle_event(event, params, socket)
+
+        {:noreply, query_done} =
+          MosaIdeWeb.EditorLive.handle_async(:run_execution, {:ok, {1, failed}}, edited)
+
+        assert query_done.assigns.has_outputs?
+        assert query_done.assigns.diagnostics == []
+
+        {:noreply, tests_done} =
+          MosaIdeWeb.EditorLive.handle_async(:run_tests, {:ok, {2, {:ok, tests}}}, query_done)
+
+        assert tests_done.assigns.test_status == :failed
+        assert tests_done.assigns.diagnostics == []
+
+        {:noreply, debug_done} =
+          MosaIdeWeb.EditorLive.handle_async(:run_debug, {:ok, {3, :start, failed}}, tests_done)
+
+        assert debug_done.assigns.debug_phase == :error
+        assert debug_done.assigns.diagnostics == []
+
+        # 編集後の再実行は診断を表示でき、以前のビルドの成否にかかわらず保持する。
+        rerun = Phoenix.Component.assign(debug_done, :test_run_seq, 3)
+
+        {:noreply, current} =
+          MosaIdeWeb.EditorLive.handle_async(:run_tests, {:ok, {3, {:ok, tests}}}, rerun)
+
+        assert [%{source: :test, line: 2}] = current.assigns.diagnostics
+
+        for result <- [build, MosaIde.Builder.parse_output(0, "", "")] do
+          {:noreply, done} =
+            MosaIdeWeb.EditorLive.handle_async(:run_build, {:ok, {4, {:ok, result}}}, current)
+
+          assert done.assigns.build_status == result.status
+          assert done.assigns.diagnostics == current.assigns.diagnostics
+        end
+      end
+    end
+
+    @tag :requires_mosa
+    test "補助平面の文字を含む行でも診断と行ジャンプに mosa の列をそのまま送る", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      view
+      |> form("#query-form")
+      |> render_submit(%{"query" => %{"code" => "a(😀, X :- Y.\n", "expression" => "true."}})
+
+      _ = render_async(view)
+
+      # ':' はコードポイントで 8 列目。Monaco 用の 9 列目への変換はブラウザ側で一度だけ行う。
+      assert_push_event(view, "prolog:diagnostics", %{markers: [%{line: 1, column: 8} | _]})
+      view |> element("#reveal-diagnostic-1") |> render_click()
+      assert_push_event(view, "prolog:reveal_line", %{line: 1, column: 8})
+    end
+
+    @tag :requires_mosa
+    test "consult 失敗時に prolog:diagnostics と診断バーを表示し、行ジャンプ・成功時クリアが動作すること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      broken_code = "parent(alice, bob).\nbad_syntax(X :- Y.\n"
+
+      view
+      |> form("#query-form")
+      |> render_submit(%{
+        "query" => %{"code" => broken_code, "expression" => "parent(alice, Who)."}
+      })
+
+      _ = render_async(view)
+
+      assert_push_event(view, "prolog:diagnostics", %{
+        markers: [%{source: "consult", severity: "error", line: 2} | _]
+      })
+
+      assert has_element?(view, "#editor-diagnostics-bar")
+      assert has_element?(view, "#reveal-diagnostic-1")
+
+      # 診断ボタンクリックで該当行へジャンプするイベントが送信されること
+      view
+      |> element("#reveal-diagnostic-1")
+      |> render_click()
+
+      assert_push_event(view, "prolog:reveal_line", %{line: 2})
+
+      # 構文を修正して再実行成功するとマーカーと診断バーが自動クリアされること
+      fixed_code = "parent(alice, bob).\n"
+
+      view
+      |> form("#query-form")
+      |> render_submit(%{
+        "query" => %{"code" => fixed_code, "expression" => "parent(alice, Who)."}
+      })
+
+      _ = render_async(view)
+
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      refute has_element?(view, "#editor-diagnostics-bar")
+    end
+
+    @tag :requires_mosac
+    test "ビルド失敗時に prolog:diagnostics を送信し、clear_build でクリアされること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      broken_code = "parent(alice, bob).\nbad_syntax(X :- Y.\n"
+
+      view
+      |> form("#build-form")
+      |> render_submit(%{
+        "build" => %{
+          "code" => broken_code,
+          "output_name" => "broken_app",
+          "interactive" => "false",
+          "debug" => "false",
+          "verbose" => "false"
+        }
+      })
+
+      _ = render_async(view, 30_000)
+
+      assert_push_event(view, "prolog:diagnostics", %{
+        markers: [%{source: "build", severity: "error", line: 2} | _]
+      })
+
+      assert has_element?(view, "#editor-diagnostics-bar")
+
+      view
+      |> element("#clear-build-button")
+      |> render_click()
+
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      refute has_element?(view, "#editor-diagnostics-bar")
+    end
+  end
+
+  describe "ファイル入出力ツールバー ＆ サンプルプリセット切替" do
+    test "初期マウント時にファイル操作ボタン・隠し file input・全プリセット選択肢が表示されること", %{
+      conn: conn
+    } do
+      {:ok, view, html} = live(conn, ~p"/editor")
+      doc = LazyHTML.from_fragment(html)
+
+      assert has_element?(view, "#editor-file-toolbar[role=\"toolbar\"]")
+      assert has_element?(view, "form#preset-form")
+      assert has_element?(view, "select#sample-preset-select[name=\"preset\"]")
+      assert has_element?(view, "button#load-preset-button[type=\"submit\"]", "サンプル読込")
+
+      assert has_element?(
+               view,
+               "input#pl-file-input[type=\"file\"][accept=\".pl,.pro,text/plain\"]"
+             )
+
+      assert has_element?(view, "button#open-pl-file-button[type=\"button\"]", ".pl を開く")
+      assert has_element?(view, "button#download-pl-file-button[type=\"button\"]", "保存 (.pl)")
+
+      assert has_element?(
+               view,
+               "#editor-file-status[phx-update=\"ignore\"][hidden][role=\"status\"]"
+             )
+
+      assert has_element?(view, "#prolog-editor-container[data-max-code-bytes=\"262144\"]")
+      assert has_element?(view, "#prolog-query-hint", "Cmd/Ctrl+Enter")
+
+      presets = MosaIdeWeb.EditorLive.sample_presets()
+      assert length(presets) == 5
+
+      option_values =
+        doc
+        |> LazyHTML.query("#sample-preset-select option")
+        |> LazyHTML.attribute("value")
+
+      assert option_values == Enum.map(presets, & &1.id)
+      assert has_element?(view, "#sample-preset-select option[value=\"family\"][selected]")
+
+      for preset <- presets do
+        assert String.valid?(preset.code)
+        assert byte_size(preset.code) <= 262_144
+        refute String.contains?(preset.code, <<0>>)
+        assert String.trim(preset.query) != ""
+      end
+    end
+
+    test "サンプルプリセット切替で prolog:load_preset・推奨クエリ反映・診断クリアが実行されること", %{
+      conn: conn
+    } do
+      {:ok, view, initial_html} = live(conn, ~p"/editor")
+      initial_editor_ids = extract_editor_ids(initial_html)
+
+      for {preset_id, expected_label, expected_code_fragment, expected_query} <- [
+            {"dcg", "DCG 文法解析", "sentence --> noun_phrase, verb_phrase.",
+             "phrase(sentence, [the, cat, chases, a, mouse])."},
+            {"japanese", "日本語述語", "親(太郎, 花子).", "先祖(太郎, Who)."},
+            {"lists", "リスト操作・再帰", "my_reverse(List, Reversed)",
+             "my_reverse([1, 2, 3, 4], Reversed)."},
+            {"unit_test", "test/3 単体テスト", "test(factorial_five,", "factorial(5, Result)."},
+            {"family", "親子関係（基本）", "grandparent(X, Z)", "grandparent(alice, Who)."}
+          ] do
+        html =
+          view
+          |> form("#preset-form", %{"preset" => preset_id})
+          |> render_submit()
+
+        assert_push_event(view, "prolog:diagnostics", %{markers: []})
+
+        assert_push_event(view, "prolog:load_preset", %{
+          id: ^preset_id,
+          label: ^expected_label,
+          code: code,
+          query: ^expected_query
+        })
+
+        assert String.contains?(code, expected_code_fragment)
+
+        doc = LazyHTML.from_fragment(html)
+
+        assert doc |> LazyHTML.query("input#prolog-query") |> LazyHTML.attribute("value") == [
+                 expected_query
+               ]
+
+        assert doc |> LazyHTML.query("input#debug-expression") |> LazyHTML.attribute("value") == [
+                 expected_query
+               ]
+
+        assert has_element?(
+                 view,
+                 "#sample-preset-select option[value=\"#{preset_id}\"][selected]"
+               )
+
+        assert extract_editor_ids(html) == initial_editor_ids
+      end
+    end
+
+    test "存在しないプリセット ID や不正ペイロードは安全に無視されること", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      _ =
+        view
+        |> element("#preset-form")
+        |> render_submit(%{"preset" => "non_existent"})
+
+      refute_push_event(view, "prolog:load_preset", %{})
+
+      _ = render_hook(view, "load_preset", %{"preset" => 123})
+      _ = render_hook(view, "load_preset", %{})
+      refute_push_event(view, "prolog:load_preset", %{})
+
+      doc = view |> render() |> LazyHTML.from_fragment()
+
+      assert doc |> LazyHTML.query("input#prolog-query") |> LazyHTML.attribute("value") == [
+               "grandparent(alice, Who)."
+             ]
+    end
+
+    test "clear_editor_diagnostics は診断がない場合は不要な push_event を送らず、診断がある場合のみクリアすること", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      # 診断が空のときは不要なイベントを送らない
+      _ = render_hook(view, "clear_editor_diagnostics", %{})
+      refute_push_event(view, "prolog:diagnostics", %{})
+
+      # 診断が入った状態を擬似的に設定し、clear_editor_diagnostics でクリアされることを確認する
+      :sys.replace_state(view.pid, fn state ->
+        diagnostic = %{
+          source: :consult,
+          severity: :error,
+          line: 2,
+          column: 1,
+          end_column: nil,
+          message: "構文エラー"
+        }
+
+        put_in(state.socket.assigns[:diagnostics], [diagnostic])
+      end)
+
+      _ = render_hook(view, "clear_editor_diagnostics", %{})
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      refute has_element?(view, "#editor-diagnostics-bar")
+    end
+
+    @tag :requires_mosa
+    test "全サンプルプリセットが実際の mosa で正常実行できること", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      for preset <- MosaIdeWeb.EditorLive.sample_presets() do
+        view
+        |> form("#query-form")
+        |> render_submit(%{
+          "query" => %{
+            "code" => preset.code,
+            "expression" => preset.query
+          }
+        })
+
+        _ = render_async(view, 10_000)
+        refute has_element?(view, "#editor-diagnostics-bar")
+        refute has_element?(view, "#output-panel [data-kind=\"error\"]")
+      end
+    end
+
+    @tag :requires_mosatest
+    test "unit_test プリセットが実際の mosatest で全件成功すること", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      unit_test_preset =
+        Enum.find(MosaIdeWeb.EditorLive.sample_presets(), &(&1.id == "unit_test"))
+
+      view
+      |> form("#test-runner-form")
+      |> render_submit(%{"test_run" => %{"code" => unit_test_preset.code}})
+
+      rendered = render_async(view, 10_000)
+      assert rendered =~ "すべてのテストが合格しました。"
+      assert has_element?(view, "#test-result-status-badge", "合格")
     end
   end
 

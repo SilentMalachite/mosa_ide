@@ -282,7 +282,7 @@ defmodule MosaIde.ProcessHelper do
       end
 
     Enum.map(prefixes, fn prefix ->
-      Regex.compile!("^" <> Regex.escape(prefix) <> "(?::(\\d+(?::\\d+)?))?:\\s*(.*)$")
+      Regex.compile!("^" <> Regex.escape(prefix) <> "(?::(\\d+(?::\\d+(?:-\\d+)?)?))?:\\s*(.*)$")
     end)
   end
 

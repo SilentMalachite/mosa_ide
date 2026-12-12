@@ -1,4 +1,9 @@
 // Monaco Editor 向け Mosa-Prolog 言語登録・文脈認識補完プロバイダ
+import {
+  attachPrologLanguageFeatures,
+  initPrologDiagnosticsListener,
+  resetLanguageFeaturesState,
+} from "./prolog_language_features.js"
 
 export const DEFAULT_LANGUAGE_ID = "mosa-prolog"
 export const DEFAULT_COMPLETIONS_URL = "/editor/completions"
@@ -42,6 +47,7 @@ export function isPrologIdentCodePoint(cp) {
     cp !== 0x00a0 &&
     cp !== 0x3000 &&
     cp !== 0xfeff &&
+    !(cp >= 0xd800 && cp <= 0xdfff) &&
     !(cp >= 0x2000 && cp <= 0x200b) &&
     !(cp >= 0x2028 && cp <= 0x2029) &&
     !(cp >= 0x3001 && cp <= 0x303f) &&
@@ -62,7 +68,11 @@ function isIdentString(text) {
   return true
 }
 
-function isVariableStartCodePoint(cp) {
+export function isGraphicChar(ch) {
+  return GRAPHIC_CHARS.has(ch)
+}
+
+export function isVariableStartCodePoint(cp) {
   return (cp >= 0x41 && cp <= 0x5a) || cp === 0x5f
 }
 
@@ -74,7 +84,7 @@ function isVariablePrefix(prefix) {
   )
 }
 
-function extractModuleNameBeforeColon(line, colonIndex) {
+export function extractModuleNameBeforeColon(line, colonIndex) {
   if (colonIndex <= 0 || line[colonIndex] !== ":") return null
   if (line.startsWith(":-", colonIndex)) return null
 
@@ -339,7 +349,7 @@ export function isInsideCommentOrQuote(textBeforeCursor) {
   return state !== "normal"
 }
 
-function codePointBefore(text, endIndex) {
+export function codePointBefore(text, endIndex) {
   if (endIndex <= 0) return null
   const last = text.charCodeAt(endIndex - 1)
   if (last >= 0xdc00 && last <= 0xdfff && endIndex >= 2) {
@@ -565,7 +575,7 @@ function escapeSnippetText(text) {
     .replace(/}/g, "\\}")
 }
 
-function skipWsAndComments(text, startIndex) {
+export function skipWsAndComments(text, startIndex) {
   let i = startIndex
   while (i < text.length) {
     const ch = text[i]
@@ -596,7 +606,7 @@ function skipWsAndComments(text, startIndex) {
   return i
 }
 
-function isEndPeriodAt(text, dotIndex) {
+export function isEndPeriodAt(text, dotIndex) {
   if (text[dotIndex] !== ".") return false
   const next = text[dotIndex + 1]
   if (next === undefined) return true
@@ -613,7 +623,7 @@ function isEndPeriodAt(text, dotIndex) {
   return text.startsWith("/*", dotIndex + 1)
 }
 
-function skipToNextSentence(text, startIndex) {
+export function skipToNextSentence(text, startIndex) {
   let state = "normal"
   let prevIdent = false
   let prevGraphic = false
@@ -636,7 +646,7 @@ function skipToNextSentence(text, startIndex) {
   return text.length
 }
 
-function scanParenthesizedArgs(text, openParenIndex) {
+export function scanParenthesizedArgs(text, openParenIndex) {
   let parenDepth = 1
   let bracketDepth = 0
   let braceDepth = 0
@@ -698,7 +708,7 @@ function scanParenthesizedArgs(text, openParenIndex) {
   return null
 }
 
-function isClauseHeadTerminator(text, index) {
+export function isClauseHeadTerminator(text, index) {
   return (
     text.startsWith(":-", index) ||
     text.startsWith("-->", index) ||
@@ -856,7 +866,7 @@ function isItemAllowedInContext(item, context) {
   }
 }
 
-function formatInlineCodeSpan(text) {
+export function formatInlineCodeSpan(text) {
   const str = String(text ?? "")
   let maxTicks = 0
   let current = 0
@@ -1020,6 +1030,13 @@ export function registerPrologLanguage(
 
   registered.add(languageId)
   return true
+}
+
+/**
+ * キャッシュ済みの補完辞書配列を取得する（未取得時は `null`）。
+ */
+export function getCachedCompletionCatalog(url = DEFAULT_COMPLETIONS_URL) {
+  return catalogCacheByUrl.has(url) ? catalogCacheByUrl.get(url) : null
 }
 
 /**
@@ -1231,7 +1248,7 @@ export function alignTruncatedTextBeforeCursor(slice) {
   return slice.slice(syncIndex)
 }
 
-function readTextBeforeCursorBounded(model, position) {
+export function readTextBeforeCursorBounded(model, position) {
   let raw = ""
   let truncated = false
 
@@ -1282,9 +1299,21 @@ function readTextBeforeCursorBounded(model, position) {
   }
 }
 
-function getModelAnalysis(model, { needImported = false, needUser = false }) {
-  if (!needImported && !needUser) {
-    return { importedModules: EMPTY_IMPORTED_SET, userItems: EMPTY_USER_ITEMS }
+export function getModelAnalysis(
+  model,
+  {
+    needImported = false,
+    needUser = false,
+    needDefinitions = false,
+    definitionsExtractor = null,
+  } = {}
+) {
+  if (!needImported && !needUser && !needDefinitions) {
+    return {
+      importedModules: EMPTY_IMPORTED_SET,
+      userItems: EMPTY_USER_ITEMS,
+      userDefinitions: EMPTY_USER_ITEMS,
+    }
   }
 
   const hasVersionId = typeof model.getVersionId === "function"
@@ -1298,6 +1327,7 @@ function getModelAnalysis(model, { needImported = false, needUser = false }) {
         fullText: null,
         importedModules: null,
         userItems: null,
+        userDefinitions: null,
       }
       modelAnalysisCache.set(model, cached)
     }
@@ -1309,6 +1339,7 @@ function getModelAnalysis(model, { needImported = false, needUser = false }) {
         fullText: currentText,
         importedModules: null,
         userItems: null,
+        userDefinitions: null,
       }
       modelAnalysisCache.set(model, cached)
     }
@@ -1327,10 +1358,21 @@ function getModelAnalysis(model, { needImported = false, needUser = false }) {
   if (needUser && cached.userItems === null) {
     cached.userItems = extractUserDefinedPredicates(ensureFullText())
   }
+  if (
+    needDefinitions &&
+    cached.userDefinitions === null &&
+    typeof definitionsExtractor === "function"
+  ) {
+    cached.userDefinitions = definitionsExtractor(ensureFullText())
+  }
 
   return {
     importedModules: needImported ? cached.importedModules : EMPTY_IMPORTED_SET,
     userItems: needUser ? cached.userItems : EMPTY_USER_ITEMS,
+    userDefinitions:
+      needDefinitions && Array.isArray(cached.userDefinitions)
+        ? cached.userDefinitions
+        : EMPTY_USER_ITEMS,
   }
 }
 
@@ -1468,6 +1510,18 @@ export function attachPrologCompletion({
     cooldownMs: providerState.failureCooldownMs,
     now: providerState.now,
   })
+
+  // ホバー解説・定義ジャンプの言語プロバイダも同一 (monaco, languageId) でシングルトン接続する
+  providerState.languageFeatures = attachPrologLanguageFeatures({
+    monaco,
+    editor,
+    languageId,
+    completionsUrl,
+    fetchImpl,
+    failureCooldownMs: providerState.failureCooldownMs,
+    now: providerState.now,
+  })
+
   return providerState
 }
 
@@ -1487,6 +1541,7 @@ function resolveMonacoInstance(event, options = {}) {
  */
 export function initPrologCompletion(options = {}) {
   if (typeof window === "undefined") return null
+  initPrologDiagnosticsListener()
   if (mountedListener) return mountedListener
 
   const logger = options.logger ?? globalThis.console
@@ -1578,6 +1633,7 @@ export function resetCompletionState() {
   inFlightFetchByUrl.clear()
   failedFetchUntilByUrl.clear()
   modelAnalysisCache = new WeakMap()
+  resetLanguageFeaturesState()
   if (mountedListener && typeof window !== "undefined") {
     window.removeEventListener("lme:editor_mounted", mountedListener)
   }

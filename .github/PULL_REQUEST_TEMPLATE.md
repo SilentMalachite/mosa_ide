@@ -17,7 +17,7 @@ Please verify all applicable items before requesting a review. / レビュー依
 
 - [ ] `mix format --check-formatted` passes / フォーマット確認がパスしている
 - [ ] `mix compile --warnings-as-errors` passes with zero warnings / 警告ゼロでコンパイルがパスしている
-- [ ] `node --test test/js/prolog_completion_test.mjs` passes / クライアント側入力補完の JS 単体テストがパスしている
+- [ ] `mix assets.build` and `node --test test/js/*.mjs` pass / フロントエンドアセットビルドおよびクライアント側 JS 単体テスト一式がパスしている
 - [ ] `MOSA_BIN_PATH=... mix test` passes (all tests) / 実 `mosa`・`mosatest`・`mosac` バイナリ環境で全テストがパスしている
 - [ ] `MOSA_BIN_PATH=/nonexistent mix test` passes (`:requires_mosa` / `:requires_mosatest` / `:requires_mosac` tests cleanly skipped) / 外部バイナリ非依存テストのみでパスしている
 - [ ] `MOSATEST_BIN_PATH=/nonexistent mix test` passes (`:requires_mosatest` tests cleanly skipped) / `mosatest` 非依存テストでパスしている
