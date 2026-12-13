@@ -213,6 +213,33 @@ defmodule MosaIde.TraceParserTest do
       assert entry4.leashed? == false
     end
 
+    test "基数付き整数リテラル（16'ff, 2'1010 等）の直後にあるクォート偽ポートに誤爆しない" do
+      assert {:ok, "", entry1} =
+               TraceParser.split_inline_port(" Call: (1) p(16'ff, ' Call: (1) fake') ? ")
+
+      assert entry1.port == :call
+      assert entry1.goal == "p(16'ff, ' Call: (1) fake')"
+
+      assert {:ok, " Call: (1) fake", entry2} =
+               TraceParser.split_inline_port(
+                 " Call: (1) fake 成功: (1) p(2'1010, ' Call: (1) fake') ? "
+               )
+
+      assert entry2.port == :exit
+      assert entry2.goal == "p(2'1010, ' Call: (1) fake')"
+
+      # 識別子直後の 16' や無効桁が続く 10' は通常のクォート開始として扱う
+      assert {:ok, "", entry3} =
+               TraceParser.split_inline_port(" Call: (1) atom16' Call: (1) fake' ? ")
+
+      assert entry3.goal == "atom16' Call: (1) fake'"
+
+      assert {:ok, "", entry4} =
+               TraceParser.split_inline_port(" Call: (1) p(10' Call: (1) fake') ? ")
+
+      assert entry4.goal == "p(10' Call: (1) fake')"
+    end
+
     test "ポートを含まない通常行や複数行は :nomatch を返す" do
       assert TraceParser.split_inline_port("hello world") == :nomatch
       assert TraceParser.split_inline_port("line1\n Call: (1) foo ? ") == :nomatch
@@ -380,6 +407,10 @@ defmodule MosaIde.TraceParserTest do
         "p('\\x41\\', Who, \"\\x0\\\", `\\101\\`, 0'\\xFF\\, 0'\\101\\, _Out)."
 
       assert TraceParser.extract_query_variables(iso_escaped) == ["Who", "_Out"]
+
+      # 基数付き整数リテラル（16'FF / 2'1010 / 36'Z）をクォートや変数と誤認せず後続変数を抽出できること
+      radix_query = "X is 16'FF, Y is 2'1010, Z is 36'Z, p(10'Ignored', foo16'AlsoIgnored', Out)."
+      assert TraceParser.extract_query_variables(radix_query) == ["X", "Y", "Z", "Out"]
     end
   end
 

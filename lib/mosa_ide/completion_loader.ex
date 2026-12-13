@@ -687,9 +687,9 @@ defmodule MosaIde.CompletionLoader do
     {:ok, Enum.reverse(acc), "", budget}
   end
 
-  # 空白・改行
-  defp do_tokenize_sentence(<<c, rest::binary>>, acc, budget)
-       when c in [?\s, ?\t, ?\n, ?\r] do
+  # 空白・改行（全角空白 U+3000 を含む）
+  defp do_tokenize_sentence(<<c::utf8, rest::binary>>, acc, budget)
+       when c in [?\s, ?\t, ?\n, ?\r, 0x3000] do
     do_tokenize_sentence(rest, acc, budget)
   end
 
@@ -741,9 +741,9 @@ defmodule MosaIde.CompletionLoader do
     end
   end
 
-  # 単独の文末ピリオド（直後が EOF・空白・改行・コメント開始）で 1 文を確定する
+  # 単独の文末ピリオド（直後が EOF・レイアウト空白・コメント開始）で 1 文を確定する
   defp do_tokenize_sentence(<<".", rest::binary>>, acc, budget) do
-    if end_period_follower?(rest) do
+    if PrologLexer.follows_full_stop?(rest) do
       {:ok, Enum.reverse([:end_period | acc]), rest, budget - 1}
     else
       do_tokenize_graphic(<<".", rest::binary>>, acc, budget)
@@ -784,63 +784,32 @@ defmodule MosaIde.CompletionLoader do
   end
 
   defp do_tokenize_number(bin, acc, budget) do
-    {digits, after_digits} = take_digits(bin, [])
+    case PrologLexer.parse_radix_integer_literal(bin) do
+      {:ok, _literal, value, rest_after_radix} ->
+        do_tokenize_sentence(rest_after_radix, [{:int, value} | acc], budget - 1)
 
-    case after_digits do
-      <<"'", rest_after_quote::binary>> ->
-        base = String.to_integer(digits)
+      :nomatch ->
+        {digits, after_digits} = take_digits(bin, [])
 
-        case consume_radix_digits(rest_after_quote, base) do
-          {:ok, value, rest_after_radix} ->
-            do_tokenize_sentence(rest_after_radix, [{:int, value} | acc], budget - 1)
+        case after_digits do
+          <<".", next, after_dot::binary>> when next in ?0..?9 ->
+            {frac, rest_after_float} = take_digits(<<next, after_dot::binary>>, [])
 
-          :nomatch ->
-            do_tokenize_sentence(after_digits, [{:int, base} | acc], budget - 1)
+            do_tokenize_sentence(
+              rest_after_float,
+              [{:float, "#{digits}.#{frac}"} | acc],
+              budget - 1
+            )
+
+          _other ->
+            do_tokenize_sentence(
+              after_digits,
+              [{:int, String.to_integer(digits)} | acc],
+              budget - 1
+            )
         end
-
-      <<".", next, after_dot::binary>> when next in ?0..?9 ->
-        {frac, rest_after_float} = take_digits(<<next, after_dot::binary>>, [])
-        do_tokenize_sentence(rest_after_float, [{:float, "#{digits}.#{frac}"} | acc], budget - 1)
-
-      _other ->
-        do_tokenize_sentence(
-          after_digits,
-          [{:int, String.to_integer(digits)} | acc],
-          budget - 1
-        )
     end
   end
-
-  defp consume_radix_digits(binary, base) when base in 2..36 do
-    {radix_str, rest} = take_radix_digits(binary, base, [])
-
-    if radix_str == "" do
-      :nomatch
-    else
-      {:ok, String.to_integer(radix_str, base), rest}
-    end
-  end
-
-  defp consume_radix_digits(_binary, _base), do: :nomatch
-
-  defp take_radix_digits(<<c, rest::binary>> = bin, base, acc) do
-    case radix_digit_value(c) do
-      val when is_integer(val) and val < base ->
-        take_radix_digits(rest, base, [<<c>> | acc])
-
-      _other ->
-        {acc |> Enum.reverse() |> IO.iodata_to_binary(), bin}
-    end
-  end
-
-  defp take_radix_digits("", _base, acc) do
-    {acc |> Enum.reverse() |> IO.iodata_to_binary(), ""}
-  end
-
-  defp radix_digit_value(c) when c in ?0..?9, do: c - ?0
-  defp radix_digit_value(c) when c in ?a..?z, do: c - ?a + 10
-  defp radix_digit_value(c) when c in ?A..?Z, do: c - ?A + 10
-  defp radix_digit_value(_c), do: nil
 
   defp do_tokenize_graphic(bin, acc, budget) do
     {graphic, after_graphic} = take_graphic(bin, [])
@@ -859,11 +828,6 @@ defmodule MosaIde.CompletionLoader do
   end
 
   defp classify_ident_token(_first_cp, word), do: {:atom, word}
-
-  defp end_period_follower?(""), do: true
-  defp end_period_follower?(<<c, _rest::binary>>) when c in [?\s, ?\t, ?\n, ?\r, ?%], do: true
-  defp end_period_follower?(<<"/*", _rest::binary>>), do: true
-  defp end_period_follower?(_other), do: false
 
   defp skip_line_comment(<<?\n, rest::binary>>), do: rest
   defp skip_line_comment(<<_c::utf8, rest::binary>>), do: skip_line_comment(rest)

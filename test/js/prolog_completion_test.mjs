@@ -5,6 +5,7 @@ import {
   DEFAULT_LANGUAGE_ID,
   FETCH_FAILURE_COOLDOWN_MS,
   MAX_BUFFER_SCAN_CHARS,
+  PROLOG_RADIX_INTEGER_PATTERN,
   PROLOG_VARIABLE_PATTERN,
   PROLOG_WORD_PATTERN,
   alignTruncatedTextBeforeCursor,
@@ -812,4 +813,57 @@ test("M-1: initPrologCompletion は event.detail.monaco / monacoLoader を優先
       globalThis.monaco = prevMonaco
     }
   }
+})
+
+test("R-1b: ISO 基数付き整数リテラルと全角空白がスキャナ・抽出・Monarch トークナイザで正しく扱われる", () => {
+  // 1. クォート内誤認防止（16'ff / 2'1010 / 36'zZ / 02'10 の後でも通常コード扱い）
+  assert.equal(isInsideCommentOrQuote("X is 16'ff, foo"), false)
+  assert.equal(isInsideCommentOrQuote("X is 2'1010 + 8'77 + 36'zZ, foo"), false)
+  assert.equal(isInsideCommentOrQuote("X is 02'10, foo"), false)
+
+  // 無効桁・範囲外基数・識別子直後の数字クォートは通常クォート開始として扱う
+  assert.equal(isInsideCommentOrQuote("X = 10'abc"), true)
+  assert.equal(isInsideCommentOrQuote("X = 16'gg"), true)
+  assert.equal(isInsideCommentOrQuote("X = foo16'ff"), true)
+  assert.equal(isInsideCommentOrQuote("X = 1'0"), true)
+  assert.equal(isInsideCommentOrQuote("X = 37'a"), true)
+
+  // 2. 節頭部に基数リテラルのみを含む述語や後続の use_module が正しく抽出される
+  const code = [
+    "mask(16'ff) :- write('ok').",
+    "flags(2'1010, 8'77) :- true.",
+    ":- use_module(library(lists)).",
+  ].join("\n")
+
+  const userPreds = extractUserDefinedPredicates(code).map((p) => p.indicator)
+  assert.deepEqual(userPreds, ["mask/1", "flags/2"])
+  assert.deepEqual([...extractImportedModules(code)], ["lists"])
+
+  // 3. Monarch トークナイザに全角空白と基数リテラル規則が登録される
+  const { monaco, getState } = createMockMonaco()
+  assert.equal(registerPrologLanguage(monaco, DEFAULT_LANGUAGE_ID), true)
+  const rootRules = getState().monarchProvider.tokenizer.root
+
+  const whiteRule = rootRules.find(([, token]) => token === "white")
+  assert.ok(whiteRule)
+  assert.equal("　 ".match(whiteRule[0])?.[0], "　 ")
+
+  const radixIndex = rootRules.findIndex(([pattern]) => pattern === PROLOG_RADIX_INTEGER_PATTERN)
+  const decimalIndex = rootRules.findIndex(
+    ([pattern, token]) => token === "number" && pattern.source === "\\b\\d+(?:\\.\\d+)?\\b"
+  )
+  assert.ok(radixIndex !== -1 && decimalIndex !== -1 && radixIndex < decimalIndex)
+
+  const matchStart = (s) => {
+    const m = s.match(PROLOG_RADIX_INTEGER_PATTERN)
+    return m && m.index === 0 ? m[0] : null
+  }
+  assert.equal(matchStart("16'ff+1"), "16'ff")
+  assert.equal(matchStart("2'1010."), "2'1010")
+  assert.equal(matchStart("36'zZ"), "36'zZ")
+  assert.equal(matchStart("02'10"), "02'10")
+  assert.equal(matchStart("10'abc%'"), null)
+  assert.equal(matchStart("16'gg'"), null)
+  assert.equal(matchStart("1'0"), null)
+  assert.equal(matchStart("37'a"), null)
 })

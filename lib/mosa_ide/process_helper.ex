@@ -15,6 +15,11 @@ defmodule MosaIde.ProcessHelper do
   @max_version_output_bytes 4_096
   @max_prompt_output_bytes 4_096
   @stderr_poll_interval_ms 50
+
+  defguardp is_shutdown_reason(reason)
+            when reason == :shutdown or
+                   (is_tuple(reason) and tuple_size(reason) >= 1 and elem(reason, 0) == :shutdown)
+
   @sha256_chunk_bytes 65_536
   @initial_prompt "?- "
 
@@ -331,36 +336,70 @@ defmodule MosaIde.ProcessHelper do
   end
 
   @doc """
-  呼び出し元や `:owner` の終了・中断時に子プロセスと一時ディレクトリを確実に回収するため、
-  非リンクの監視付きワーカープロセス上で専用一時ディレクトリを用意して `fun.(work_dir, watcher)` を実行します。
+  呼び出し元や `:owner` の終了・中断、およびアプリケーション停止時に子プロセスと一時ディレクトリを
+  確実に回収するため、`Task.Supervisor`（既定 `MosaIde.WorkerSupervisor`）配下の非リンク監視付き
+  ワーカープロセス上で専用一時ディレクトリを用意して `fun.(work_dir, watcher)` を実行します。
   """
   @spec run_in_isolated_worker(keyword(), (String.t(), watcher() -> term())) :: term()
   def run_in_isolated_worker(opts, fun) when is_list(opts) and is_function(fun, 2) do
     owner = Keyword.get(opts, :owner)
     temp_prefix = Keyword.fetch!(opts, :temp_prefix)
     crash_tag = Keyword.fetch!(opts, :crash_tag)
+    supervisor = Keyword.get(opts, :supervisor, MosaIde.WorkerSupervisor)
 
     caller_pid = self()
     run_ref = make_ref()
 
-    {worker_pid, worker_ref} =
-      spawn_monitor(fn ->
-        execute_in_isolated_worker(caller_pid, run_ref, owner, temp_prefix, fun)
-      end)
+    case Task.Supervisor.start_child(
+           supervisor,
+           fn ->
+             # Supervisor シャットダウン時も after の一時ディレクトリ削除やポート停止を完了させる
+             Process.flag(:trap_exit, true)
+             caller_ref = Process.monitor(caller_pid)
 
-    receive do
-      {^run_ref, reply} ->
-        Process.demonitor(worker_ref, [:flush])
-        reply
+             receive do
+               {^run_ref, :start} ->
+                 execute_in_isolated_worker(
+                   caller_pid,
+                   caller_ref,
+                   run_ref,
+                   owner,
+                   temp_prefix,
+                   fun
+                 )
 
-      {:DOWN, ^worker_ref, :process, ^worker_pid, reason} ->
+               {:DOWN, ^caller_ref, :process, ^caller_pid, _reason} ->
+                 :ok
+
+               {:EXIT, _pid, reason} when is_shutdown_reason(reason) ->
+                 Process.demonitor(caller_ref, [:flush])
+                 :ok
+             end
+           end,
+           restart: :temporary
+         ) do
+      {:ok, worker_pid} ->
+        worker_ref = Process.monitor(worker_pid)
+        send(worker_pid, {run_ref, :start})
+
+        receive do
+          {^run_ref, reply} ->
+            Process.demonitor(worker_ref, [:flush])
+            reply
+
+          {:DOWN, ^worker_ref, :process, ^worker_pid, reason} ->
+            {:error, {crash_tag, reason}}
+        end
+
+      {:error, reason} ->
         {:error, {crash_tag, reason}}
     end
   end
 
   @doc """
-  隔離ワーカーが監視中の呼び出し元プロセスおよび `:owner` プロセスの生存を確認します。
-  いずれかが終了済みの場合は `{:error, :cancelled}` を返します。
+  隔離ワーカーが監視中の呼び出し元プロセスおよび `:owner` プロセスの生存、
+  ならびに Supervisor からのシャットダウン通知を確認します。
+  いずれかが終了済みまたはシャットダウン中の場合は `{:error, :cancelled}` を返します。
   """
   @spec check_watched_alive(watcher()) :: :ok | {:error, :cancelled}
   def check_watched_alive(%{
@@ -372,6 +411,9 @@ defmodule MosaIde.ProcessHelper do
     receive do
       {:DOWN, ref, :process, _pid, _reason}
       when ref == caller_ref or (is_reference(owner_ref) and ref == owner_ref) ->
+        {:error, :cancelled}
+
+      {:EXIT, _pid, reason} when is_shutdown_reason(reason) ->
         {:error, :cancelled}
     after
       0 ->
@@ -695,9 +737,7 @@ defmodule MosaIde.ProcessHelper do
     end
   end
 
-  defp execute_in_isolated_worker(caller_pid, run_ref, owner, temp_prefix, fun) do
-    caller_ref = Process.monitor(caller_pid)
-
+  defp execute_in_isolated_worker(caller_pid, caller_ref, run_ref, owner, temp_prefix, fun) do
     {owner_pid, owner_ref} =
       if is_pid(owner) and owner != caller_pid do
         {owner, Process.monitor(owner)}
@@ -739,10 +779,14 @@ defmodule MosaIde.ProcessHelper do
          stderr_path,
          kill_tree?
        ) do
-    # 大量の出力チャンクが滞留していても呼び出し元や :owner の停止を優先検知して即座に中断する
+    # 大量の出力チャンクが滞留していても呼び出し元や :owner の停止・Supervisor 終了を優先検知して即座に中断する
     receive do
       {:DOWN, ref, :process, _pid, _reason}
       when ref == caller_ref or (is_reference(owner_ref) and ref == owner_ref) ->
+        stop_port_by_strategy(port, os_pid, kill_tree?)
+        {:error, :cancelled}
+
+      {:EXIT, _pid, reason} when is_shutdown_reason(reason) ->
         stop_port_by_strategy(port, os_pid, kill_tree?)
         {:error, :cancelled}
     after
@@ -763,6 +807,10 @@ defmodule MosaIde.ProcessHelper do
           receive do
             {:DOWN, ref, :process, _pid, _reason}
             when ref == caller_ref or (is_reference(owner_ref) and ref == owner_ref) ->
+              stop_port_by_strategy(port, os_pid, kill_tree?)
+              {:error, :cancelled}
+
+            {:EXIT, _pid, reason} when is_shutdown_reason(reason) ->
               stop_port_by_strategy(port, os_pid, kill_tree?)
               {:error, :cancelled}
 

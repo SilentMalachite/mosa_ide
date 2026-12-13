@@ -292,7 +292,8 @@ defmodule MosaIde.ProcessHelperTest do
         ProcessHelper.run_in_isolated_worker(
           [temp_prefix: "mosa_helper_worker", crash_tag: :worker_crashed],
           fn work_dir, watcher ->
-            send(parent, {:work_dir, work_dir})
+            send(parent, {:work_dir, work_dir, self()})
+            assert self() in Task.Supervisor.children(MosaIde.WorkerSupervisor)
             assert File.dir?(work_dir)
             assert :ok == ProcessHelper.check_watched_alive(watcher)
             {:ok, :completed}
@@ -300,14 +301,62 @@ defmodule MosaIde.ProcessHelperTest do
         )
 
       assert {:ok, :completed} == result
-      assert_receive {:work_dir, work_dir}
+      assert_receive {:work_dir, work_dir, _worker_pid}
       refute File.exists?(work_dir)
 
-      assert {:error, {:worker_crashed, :forced_crash}} ==
-               ProcessHelper.run_in_isolated_worker(
-                 [temp_prefix: "mosa_helper_worker", crash_tag: :worker_crashed],
-                 fn _work_dir, _watcher -> exit(:forced_crash) end
-               )
+      capture_log(fn ->
+        assert {:error, {:worker_crashed, :forced_crash}} ==
+                 ProcessHelper.run_in_isolated_worker(
+                   [temp_prefix: "mosa_helper_worker", crash_tag: :worker_crashed],
+                   fn _work_dir, _watcher -> exit(:forced_crash) end
+                 )
+      end)
+    end
+
+    test "run_in_isolated_worker/2 は Supervisor シャットダウン時に外部プロセスと一時ディレクトリを確実に回収する" do
+      {:ok, test_sup} = Task.Supervisor.start_link()
+      sh_bin = System.find_executable("sh")
+      assert is_binary(sh_bin)
+
+      parent = self()
+
+      caller_task =
+        Task.async(fn ->
+          ProcessHelper.run_in_isolated_worker(
+            [
+              supervisor: test_sup,
+              temp_prefix: "mosa_helper_shutdown",
+              crash_tag: :worker_crashed
+            ],
+            fn work_dir, watcher ->
+              {:ok, port} =
+                ProcessHelper.safe_open_port(sh_bin, [
+                  :binary,
+                  :exit_status,
+                  cd: String.to_charlist(work_dir),
+                  args: ["-c", "exec sleep 30"]
+                ])
+
+              os_pid = ProcessHelper.fetch_os_pid(port)
+              send(parent, {:started, work_dir, os_pid})
+
+              deadline = System.monotonic_time(:millisecond) + 10_000
+
+              ProcessHelper.collect_port_output(port, os_pid, deadline, 65_536, watcher,
+                timeout_reason: :timeout
+              )
+            end
+          )
+        end)
+
+      assert_receive {:started, work_dir, os_pid}, 2_000
+      assert File.dir?(work_dir)
+      assert os_process_alive?(os_pid)
+
+      assert :ok == Supervisor.stop(test_sup, :normal)
+      assert {:error, :cancelled} == Task.await(caller_task, 5_000)
+      assert wait_until(fn -> not os_process_alive?(os_pid) end)
+      refute File.exists?(work_dir)
     end
 
     test "run_in_isolated_worker/2 が :owner プロセスの停止を check_watched_alive/1 で検知する" do

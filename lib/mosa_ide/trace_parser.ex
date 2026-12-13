@@ -209,7 +209,7 @@ defmodule MosaIde.TraceParser do
   出現順（重複なし）で抽出します。
 
   クォート文字列（`'...'` / `"..."` / `` `...` ``）、コメント（`%` / `/* ... */`）、
-  文字コード記法（`0'X` 等）、数値リテラル（`0xFF`, `1.0E5` 等）、および無名変数 `_` は除外します。
+  文字コード記法（`0'X` 等）、数値リテラル（`0xFF`, `16'FF`, `1.0E5` 等）、および無名変数 `_` は除外します。
   """
   @spec extract_query_variables(binary()) :: [String.t()]
   def extract_query_variables(query) when is_binary(query) do
@@ -342,8 +342,8 @@ defmodule MosaIde.TraceParser do
     end)
   end
 
-  # Prolog のシングルクォート規則に従い、クォート外の 0' 文字コード記法と
-  # クォート内の '' / \ エスケープを考慮してクォートが閉じているかを判定する
+  # Prolog のシングルクォート規則に従い、クォート外の 0' 文字コード記法・
+  # 基数付き整数リテラル（<2..36>'<digits>）とクォート内の '' / \ エスケープを考慮して判定する
   defp balanced_single_quotes?(text) when is_binary(text) do
     scan_quotes(text, :outside, false)
   end
@@ -358,6 +358,17 @@ defmodule MosaIde.TraceParser do
 
       :nomatch ->
         <<"0", rest::binary>> = bin
+        scan_quotes(rest, :outside, true)
+    end
+  end
+
+  defp scan_quotes(<<c, _::binary>> = bin, :outside, false) when c in ?0..?9 do
+    case PrologLexer.consume_radix_integer_literal(bin) do
+      {:ok, _literal, rest} ->
+        scan_quotes(rest, :outside, true)
+
+      :nomatch ->
+        <<_digit, rest::binary>> = bin
         scan_quotes(rest, :outside, true)
     end
   end
@@ -447,6 +458,17 @@ defmodule MosaIde.TraceParser do
 
       :nomatch ->
         <<"0", rest::binary>> = bin
+        scan_vars(rest, :normal, true, vars_rev, seen)
+    end
+  end
+
+  defp scan_vars(<<c, _::binary>> = bin, :normal, false, vars_rev, seen) when c in ?0..?9 do
+    case PrologLexer.consume_radix_integer_literal(bin) do
+      {:ok, _literal, rest} ->
+        scan_vars(rest, :normal, true, vars_rev, seen)
+
+      :nomatch ->
+        <<_digit, rest::binary>> = bin
         scan_vars(rest, :normal, true, vars_rev, seen)
     end
   end

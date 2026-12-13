@@ -147,6 +147,18 @@ defmodule MosaIde.CompletionLoaderTest do
       assert parsed.ops == [%{priority: 1100, type: "xfy", operators: [";"]}]
     end
 
+    test "全角空白（U+3000）区切り・文末ピリオド後続全角空白および基数リテラルを正しく解析する" do
+      source =
+        ":-　encoding(utf8).　\n" <>
+          ":-　module(fullwidth_mod,　[foo/2'10,　bar/16'a,　op(16'1f4,　yfx,　myop)]).　\n" <>
+          "foo(X, X).\n"
+
+      assert {:ok, parsed} = CompletionLoader.parse_module_source(source)
+      assert parsed.module == "fullwidth_mod"
+      assert parsed.exports == [{"foo", 2}, {"bar", 10}]
+      assert parsed.ops == [%{priority: 500, type: "yfx", operators: ["myop"]}]
+    end
+
     test ":- module/2 完了後や最初の非ディレクティブ節以降の本文を走査せず安全に打ち切る" do
       # module/2 より下に基数表記 16'FF や未閉じクォートがあっても影響を受けない
       module_with_body = """

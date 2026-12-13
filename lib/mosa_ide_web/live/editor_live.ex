@@ -1912,7 +1912,7 @@ defmodule MosaIdeWeb.EditorLive do
   defp extract_run_params(_params, _fallback_code), do: {:error, :invalid_payload}
 
   defp start_session(socket) do
-    case Session.start(owner: self()) do
+    case DynamicSupervisor.start_child(MosaIde.SessionSupervisor, {Session, [owner: self()]}) do
       {:ok, pid} ->
         ref = Process.monitor(pid)
 
@@ -2258,7 +2258,10 @@ defmodule MosaIdeWeb.EditorLive do
       :stopped ->
         socket = cleanup_stale_debug_monitor(socket)
 
-        case DebugSession.start(owner: self()) do
+        case DynamicSupervisor.start_child(
+               MosaIde.SessionSupervisor,
+               {DebugSession, [owner: self()]}
+             ) do
           {:ok, pid} ->
             ref = Process.monitor(pid)
 

@@ -32,51 +32,32 @@ Phoenix LiveViewとElixirの`Port`だけで組んでいます。
 
 ```mermaid
 flowchart TB
-    subgraph Browser["ブラウザ"]
+    subgraph Browser["1. ブラウザ層"]
         UI["Monaco Editor (入力補完) + クエリ / デバッグ / テスト / ビルド UI"]
     end
 
-    subgraph Web["Phoenix Web 層"]
-        LV["EditorLive (LiveView)"]
-        CC["CompletionController"]
-        BC["BuildArtifactController"]
+    subgraph Web["2. Phoenix Web 層"]
+        direction TB
+        LV["EditorLive (LiveView / WebSocket)"]
+        CC["CompletionController (GET /editor/completions)"]
+        BC["BuildArtifactController (GET /builds/:token/download)"]
+        LV ~~~ CC ~~~ BC
     end
 
-    subgraph Core["Elixir プロセス管理・キャッシュ層"]
-        CL["CompletionLoader (:persistent_term キャッシュ)"]
-        CAT["CompletionCatalog (静的カタログ + stdlib 統合)"]
-        SESS["Session (GenServer / 常駐 REPL 制御)"]
-        DBG["DebugSession (GenServer) + TraceParser"]
-        TR["TestRunner (隔離実行 / stdout・stderr 分離)"]
-        BLD["Builder (隔離ビルド / ツリー一括停止)"]
-        ART["BuildArtifactStore (256bit トークン / TTL 保管)"]
+    subgraph Backend["3. Elixir 制御層とローカルバイナリ (mosa 0.5.x)"]
+        direction TB
+        COMP["入力補完: CompletionLoader (:persistent_term) + Catalog"]
+        REPL["常駐 REPL: Session (GenServer) ⇄ mosa (Elixir Port)"]
+        DBG["対話デバッガ: DebugSession + TraceParser ⇄ mosa (Elixir Port)"]
+        TEST["テスト実行: TestRunner (隔離・出力分離) ⇄ mosatest"]
+        BUILD["ビルド実行: Builder (ツリー一括 SIGKILL) ⇄ mosac + C++20"]
+        ART["成果物保管: BuildArtifactStore (256bit トークン / TTL)"]
+        COMP ~~~ REPL ~~~ DBG ~~~ TEST ~~~ BUILD
+        BUILD -.->|"成果物登録"| ART
     end
 
-    subgraph Local["ローカルバイナリ (mosa 0.5.x)"]
-        MOSA_R["mosa (常駐 REPL)"]
-        MOSA_D["mosa (対話デバッガ)"]
-        MOSA_T["mosatest (テストランナー)"]
-        MOSA_C["mosac (+ C++20 ツールチェーン)"]
-    end
-
-    UI <-->|"WebSocket (実行・リセットのみ)"| LV
-    UI -->|"GET /editor/completions (ETag / 304)"| CC
-    UI -->|"GET /builds/:token/download"| BC
-
-    CC --> CL
-    CL --> CAT
-    BC --> ART
-
-    LV --> SESS
-    LV --> DBG
-    LV --> TR
-    LV --> BLD
-    LV --> ART
-
-    SESS <-->|"Elixir Port"| MOSA_R
-    DBG <-->|"Elixir Port"| MOSA_D
-    TR <-->|"Elixir Port (POSIX sh)"| MOSA_T
-    BLD <-->|"Elixir Port (POSIX sh)"| MOSA_C
+    Browser <-->|"WebSocket (実行・リセット) / HTTP (補完・DL)"| Web
+    Web <-->|"プロセス制御・キャッシュ参照"| Backend
 ```
 
 Phoenix LiveViewを選んだ最大の理由は、画面と外部OSプロセスの生存期間を1対1で結びつけやすい点です。

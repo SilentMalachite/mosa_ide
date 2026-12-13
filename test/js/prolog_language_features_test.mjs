@@ -945,3 +945,29 @@ test("診断マーカーの正規化・サロゲート境界保護・行ジャ�
     }
   }
 })
+
+test("R-1b: 基数リテラルを含む節頭部の定義抽出および同一行後続ゴールの定義ジャンプが崩れない", () => {
+  const code = [
+    "helper(X) :- X > 0.",
+    "mask(16'ff) :- helper(2'1010).",
+  ].join("\n")
+
+  const defs = extractUserPredicateDefinitions(code)
+  assert.deepEqual(
+    defs.map((d) => ({ indicator: d.indicator, line: d.lineNumber })),
+    [
+      { indicator: "helper/1", line: 1 },
+      { indicator: "mask/1", line: 2 },
+    ]
+  )
+
+  const model = createMockModel(code, { uri: "inmemory://radix.pl" })
+  // 2 行目の `mask(16'ff) :- helper(2'1010).` 内の `helper` から 1 行目へジャンプできること
+  const target = extractPredicateTargetAtPosition(model, { lineNumber: 2, column: 18 })
+  assert.equal(target?.name, "helper")
+  assert.equal(target?.arity, 1)
+
+  const locations = findDefinitionsAtPosition(model, { lineNumber: 2, column: 18 })
+  assert.equal(locations.length, 1)
+  assert.equal(locations[0].range.startLineNumber, 1)
+})

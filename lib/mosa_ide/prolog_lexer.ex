@@ -1,7 +1,7 @@
 defmodule MosaIde.PrologLexer do
   @moduledoc """
-  `MosaIde.QueryNormalizer` および `MosaIde.TraceParser` で共通利用する、
-  ISO/IEC 13211-1 準拠の Prolog 字句判定・エスケープ消費ヘルパーです。
+  `MosaIde.QueryNormalizer`、`MosaIde.TraceParser`、および `MosaIde.CompletionLoader` で
+  共通利用する、ISO/IEC 13211-1 準拠の Prolog 字句判定・エスケープ消費ヘルパーです。
 
   本モジュールはアプリケーション内部利用専用であり、外部向けの公開 API ではありません。
   """
@@ -40,6 +40,31 @@ defmodule MosaIde.PrologLexer do
   end
 
   def graphic_char?(_c), do: false
+
+  @doc """
+  コードポイントが ISO Prolog のレイアウト空白（半角空白・タブ・改行）または
+  全角空白（`U+3000`）であるかを判定します。
+  """
+  @spec layout_char?(non_neg_integer()) :: boolean()
+  def layout_char?(c) when c in [?\s, ?\t, ?\n, ?\r, 0x3000], do: true
+  def layout_char?(_c), do: false
+
+  @doc """
+  ピリオド（`.`）の直後が文末ピリオド（full-stop）の条件を満たすかを判定します。
+
+  直後が入力終端、レイアウト空白（全角空白を含む）、行コメント（`%`）、
+  またはブロックコメント開始（`/*`）の場合に `true` を返します。
+  """
+  @spec follows_full_stop?(binary()) :: boolean()
+  def follows_full_stop?(""), do: true
+
+  def follows_full_stop?(<<c::utf8, _rest::binary>>)
+      when c in [?\s, ?\t, ?\n, ?\r, 0x3000],
+      do: true
+
+  def follows_full_stop?("%" <> _rest), do: true
+  def follows_full_stop?("/*" <> _rest), do: true
+  def follows_full_stop?(_other), do: false
 
   @doc """
   先頭の ISO/IEC 13211-1 16進エスケープ（`\\x<hex>\\`）または
@@ -97,6 +122,46 @@ defmodule MosaIde.PrologLexer do
   def consume_char_code_literal(_other), do: :nomatch
 
   @doc """
+  単語境界にある基数付き整数リテラル（`<2..36>'<digits>`）を先頭から 1 トークン分消費します。
+
+  一致した場合は `{:ok, literal, rest}`、一致しない場合は `:nomatch` を返します。
+  """
+  @spec consume_radix_integer_literal(binary()) :: {:ok, binary(), binary()} | :nomatch
+  def consume_radix_integer_literal(bin) when is_binary(bin) do
+    case parse_radix_integer_literal(bin) do
+      {:ok, literal, _value, rest} -> {:ok, literal, rest}
+      :nomatch -> :nomatch
+    end
+  end
+
+  @doc """
+  単語境界にある基数付き整数リテラル（`<2..36>'<digits>`）を先頭から解析し、
+  リテラル文字列・整数値・残りバイナリを返します。
+
+  一致した場合は `{:ok, literal, value, rest}`、一致しない場合は `:nomatch` を返します。
+  """
+  @spec parse_radix_integer_literal(binary()) ::
+          {:ok, binary(), non_neg_integer(), binary()} | :nomatch
+  def parse_radix_integer_literal(<<c, _rest::binary>> = bin) when c in ?0..?9 do
+    case take_radix_base(bin, 0, []) do
+      {:ok, base, base_digits, rest_after_quote} when base in 2..36 ->
+        case take_radix_digits(rest_after_quote, base, []) do
+          {"", _rest} ->
+            :nomatch
+
+          {radix_str, rest_after_radix} ->
+            literal = base_digits <> "'" <> radix_str
+            {:ok, literal, String.to_integer(radix_str, base), rest_after_radix}
+        end
+
+      _other ->
+        :nomatch
+    end
+  end
+
+  def parse_radix_integer_literal(_other), do: :nomatch
+
+  @doc """
   クォート文字列（`'...'` / `"..."` / `` `...` ``）内のバックスラッシュエスケープを
   先頭から 1 シーケンス分消費します。
 
@@ -142,4 +207,39 @@ defmodule MosaIde.PrologLexer do
 
   defp octal_digit?(c) when c in ?0..?7, do: true
   defp octal_digit?(_c), do: false
+
+  defp take_radix_base(<<c, rest::binary>>, base, acc) when c in ?0..?9 do
+    next_base = base * 10 + (c - ?0)
+
+    if next_base > 36 do
+      :nomatch
+    else
+      take_radix_base(rest, next_base, [<<c>> | acc])
+    end
+  end
+
+  defp take_radix_base(<<"'", rest::binary>>, base, acc) when base in 2..36 do
+    {:ok, base, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+  end
+
+  defp take_radix_base(_other, _base, _acc), do: :nomatch
+
+  defp take_radix_digits(<<c, rest::binary>> = bin, base, acc) do
+    case radix_digit_value(c) do
+      val when is_integer(val) and val < base ->
+        take_radix_digits(rest, base, [<<c>> | acc])
+
+      _other ->
+        {acc |> Enum.reverse() |> IO.iodata_to_binary(), bin}
+    end
+  end
+
+  defp take_radix_digits("", _base, acc) do
+    {acc |> Enum.reverse() |> IO.iodata_to_binary(), ""}
+  end
+
+  defp radix_digit_value(c) when c in ?0..?9, do: c - ?0
+  defp radix_digit_value(c) when c in ?a..?z, do: c - ?a + 10
+  defp radix_digit_value(c) when c in ?A..?Z, do: c - ?A + 10
+  defp radix_digit_value(_c), do: nil
 end

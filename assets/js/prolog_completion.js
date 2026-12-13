@@ -15,6 +15,21 @@ export const PROLOG_WORD_PATTERN =
   /[A-Za-z0-9_\u0080-\u009f\u00a1-\u1fff\u200c-\u2027\u202a-\u2fff\u3040-\ufefe\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\uff66-\uffff]+/
 export const PROLOG_VARIABLE_PATTERN =
   /[A-Z_][A-Za-z0-9_\u0080-\u009f\u00a1-\u1fff\u200c-\u2027\u202a-\u2fff\u3040-\ufefe\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\uff66-\uffff]*/
+// ISO Prolog 基数付き整数リテラル（<2..36>'<digits>）を基数ごとの有効桁集合で厳密に一致させるパターン
+export const PROLOG_RADIX_INTEGER_PATTERN = new RegExp(
+  `0*(?:${Array.from({ length: 35 }, (_, offset) => {
+    const base = offset + 2
+    if (base <= 10) {
+      return `${base}'[0-${base - 1}]+`
+    }
+    const maxLetterOffset = base - 11
+    const lower = String.fromCharCode(97 + maxLetterOffset)
+    const upper = String.fromCharCode(65 + maxLetterOffset)
+    const letterRange =
+      maxLetterOffset === 0 ? "aA" : `a-${lower}A-${upper}`
+    return `${base}'[0-9${letterRange}]+`
+  }).join("|")})`
+)
 
 const GRAPHIC_CHARS = new Set("#$&*+-./:<=>?@^~\\".split(""))
 const EMPTY_IMPORTED_SET = new Set()
@@ -177,6 +192,41 @@ function consumeCharCodeLiteral(text, index) {
   return afterQuote + (cp > 0xffff ? 2 : 1)
 }
 
+function radixDigitValue(code) {
+  if (code >= 48 && code <= 57) return code - 48
+  if (code >= 97 && code <= 122) return code - 97 + 10
+  if (code >= 65 && code <= 90) return code - 65 + 10
+  return -1
+}
+
+function consumeRadixIntegerLiteral(text, index) {
+  let i = index
+  let base = 0
+  let hasBaseDigits = false
+
+  while (i < text.length) {
+    const code = text.charCodeAt(i)
+    if (code < 48 || code > 57) break
+    hasBaseDigits = true
+    base = base * 10 + (code - 48)
+    if (base > 36) return -1
+    i += 1
+  }
+
+  if (!hasBaseDigits || base < 2 || base > 36 || text[i] !== "'") {
+    return -1
+  }
+
+  let j = i + 1
+  while (j < text.length) {
+    const val = radixDigitValue(text.charCodeAt(j))
+    if (val < 0 || val >= base) break
+    j += 1
+  }
+
+  return j > i + 1 ? j : -1
+}
+
 function consumeQuotedAdvance(text, index, quoteChar) {
   const ch = text[index]
   if (ch === "\n" || ch === "\r") {
@@ -233,6 +283,18 @@ function stepPrologScan(
     }
 
     const ch = text[index]
+    if (!prevIdent && ch >= "0" && ch <= "9") {
+      const radixEnd = consumeRadixIntegerLiteral(text, index)
+      if (radixEnd !== -1) {
+        return {
+          kind: "radix_int",
+          nextIndex: radixEnd,
+          nextState: "normal",
+          nextPrevIdent: true,
+        }
+      }
+    }
+
     if (ch === "%") {
       return {
         kind: "line_comment_start",
@@ -658,7 +720,11 @@ export function scanParenthesizedArgs(text, openParenIndex) {
   for (let i = openParenIndex + 1; i < text.length; ) {
     const step = stepPrologScan(text, i, state, prevIdent)
 
-    if (step.kind === "char_code" || step.kind === "quote_start") {
+    if (
+      step.kind === "char_code" ||
+      step.kind === "radix_int" ||
+      step.kind === "quote_start"
+    ) {
       hasContent = true
     } else if (step.kind === "normal") {
       const ch = step.ch
@@ -1005,13 +1071,14 @@ export function registerPrologLanguage(
       defaultToken: "",
       tokenizer: {
         root: [
-          [/[ \t\r\n]+/, "white"],
+          [/[ \t\r\n\u3000]+/, "white"],
           [/%.*/, "comment"],
           [/\/\*/, "comment", "@blockComment"],
           [/'(?:''|\\.|[^'\\\r\n])*'/, "string"],
           [/"(?:\\.|[^"\\\r\n])*"/, "string"],
           [/`(?:\\.|[^`\\\r\n])*`/, "string"],
           [/0'(?:''|\\x[0-9a-fA-F]+\\|\\[0-7]+\\|\\.|[^\r\n])/, "number"],
+          [PROLOG_RADIX_INTEGER_PATTERN, "number"],
           [/\b\d+(?:\.\d+)?\b/, "number"],
           [/:-|-->|\?-/, "keyword"],
           [/[()[\]{},|;.!]/, "delimiter"],

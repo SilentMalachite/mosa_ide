@@ -9,11 +9,18 @@ defmodule MosaIde.Application do
   def start(_type, _args) do
     children = [
       MosaIdeWeb.Telemetry,
-      {DNSCluster, query: Application.get_env(:mosa_ide, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: MosaIde.PubSub},
       MosaIde.BuildArtifactStore,
-      # Start a worker by calling: MosaIde.Worker.start_link(arg)
-      # {MosaIde.Worker, arg},
+      # セッション・隔離ワーカーを Endpoint より先に起動し、停止時は Endpoint 終了後に
+      # 各プロセスの terminate/2（mosa の強制終了と一時ディレクトリ削除）完了を待機する
+      Supervisor.child_spec(
+        {DynamicSupervisor, name: MosaIde.SessionSupervisor, strategy: :one_for_one},
+        id: MosaIde.SessionSupervisor
+      ),
+      Supervisor.child_spec(
+        {Task.Supervisor, name: MosaIde.WorkerSupervisor},
+        id: MosaIde.WorkerSupervisor
+      ),
       # Start to serve requests, typically the last entry
       MosaIdeWeb.Endpoint
     ]

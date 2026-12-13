@@ -8,7 +8,8 @@ defmodule MosaIde.QueryNormalizer do
   - クォート外にある行末コメント（`% ...`）およびブロックコメント（`/* ... */`）の除去
   - シングルクォート（`'...'`）、ダブルクォート（`"..."`）、バッククォート（`` `...` ``）、
     ISO 16進／8進エスケープ（`\\x<hex>\\` / `\\<octal>\\`）、
-    および文字コード記法（`0'a`, `0'%`, `0'''`, `0'\\'`, `0'.`, `0'\\x41\\` 等）の保護
+    文字コード記法（`0'a`, `0'%`, `0'''`, `0'\\'`, `0'.`, `0'\\x41\\` 等）、
+    および基数付き整数リテラル（`16'ff`, `2'1010`, `36'zZ` 等）の保護
   - クォート外の空行・コメント単独行の除去と単一行連結（REPL 行単位エラー時の 2 行目以降独立実行を防止）
   - クォート内のエスケープされていない生改行の事前検出（`\\` による継続行エスケープ `\\\\\\n` は ISO 規則に従い空文字へ畳み込み）
   - 閉じていないクォートおよび閉じていないブロックコメントの事前検出
@@ -131,21 +132,10 @@ defmodule MosaIde.QueryNormalizer do
     scan(rest, :normal, flush_line(acc))
   end
 
-  defp scan(<<ws, rest::binary>>, :normal, acc) when ws in [?\s, ?\t] do
+  defp scan(<<ws::utf8, rest::binary>>, :normal, acc) when ws in [?\s, ?\t, 0x3000] do
     next_acc = %{
       acc
-      | line: [<<ws>> | acc.line],
-        prev_ident?: false,
-        prev_graphic?: false
-    }
-
-    scan(rest, :normal, next_acc)
-  end
-
-  defp scan("\u3000" <> rest, :normal, acc) do
-    next_acc = %{
-      acc
-      | line: ["\u3000" | acc.line],
+      | line: [<<ws::utf8>> | acc.line],
         prev_ident?: false,
         prev_graphic?: false
     }
@@ -180,6 +170,28 @@ defmodule MosaIde.QueryNormalizer do
     end
   end
 
+  # 基数付き整数リテラル（直前が識別子/数字でない単語境界の <2..36>'<digits> のみ対象）
+  defp scan(<<c, _::binary>> = bin, :normal, %{prev_ident?: false} = acc) when c in ?0..?9 do
+    case PrologLexer.consume_radix_integer_literal(bin) do
+      {:ok, literal, rest} ->
+        next_acc = %{
+          acc
+          | line: [literal | acc.line],
+            line_has_content?: true,
+            last_token: :other,
+            last_token_graphic?: false,
+            prev_ident?: true,
+            prev_graphic?: false
+        }
+
+        scan(rest, :normal, next_acc)
+
+      :nomatch ->
+        <<digit, rest::binary>> = bin
+        scan_normal_char(digit, rest, acc)
+    end
+  end
+
   defp scan("'" <> rest, :normal, acc) do
     scan(rest, :single_quote, enter_quote(acc, "'"))
   end
@@ -193,7 +205,7 @@ defmodule MosaIde.QueryNormalizer do
   end
 
   defp scan("." <> rest, :normal, acc) do
-    full_stop? = not acc.prev_graphic? and follows_full_stop?(rest)
+    full_stop? = not acc.prev_graphic? and PrologLexer.follows_full_stop?(rest)
     token_kind = if full_stop?, do: :period, else: :other
 
     next_acc = %{
@@ -396,12 +408,4 @@ defmodule MosaIde.QueryNormalizer do
       {:other, false} -> {:ok, cleaned <> "."}
     end
   end
-
-  # ISO Prolog の文末ピリオド（full-stop）条件: 直後が EOF・レイアウト文字・コメント開始のいずれか
-  defp follows_full_stop?(""), do: true
-  defp follows_full_stop?(<<ws, _::binary>>) when ws in [?\s, ?\t, ?\n], do: true
-  defp follows_full_stop?("\u3000" <> _), do: true
-  defp follows_full_stop?("%" <> _), do: true
-  defp follows_full_stop?("/*" <> _), do: true
-  defp follows_full_stop?(_other), do: false
 end

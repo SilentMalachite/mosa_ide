@@ -27,9 +27,6 @@ defmodule MosaIdeWeb.EditorComponents do
       </div>
 
       <nav aria-label="主要ナビゲーション" class="flex flex-none items-center gap-3">
-        <.link navigate={~p"/"} class="btn btn-ghost btn-sm">
-          ホーム
-        </.link>
         <Layouts.theme_toggle />
       </nav>
     </header>

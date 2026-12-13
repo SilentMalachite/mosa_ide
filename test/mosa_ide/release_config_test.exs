@@ -74,7 +74,7 @@ defmodule MosaIde.ReleaseConfigTest do
       assert Keyword.get(endpoint1, :url) == [host: "localhost", port: 4000, scheme: "http"]
       assert Keyword.get(endpoint1, :check_origin) == ["//localhost", "//127.0.0.1"]
       refute Keyword.has_key?(endpoint1, :server)
-      assert get_in(config1, [:mosa_ide, :dns_cluster_query]) == :ignore
+      refute Keyword.has_key?(Keyword.fetch!(config1, :mosa_ide), :dns_cluster_query)
 
       secret1 = Keyword.fetch!(endpoint1, :secret_key_base)
       secret2 = Keyword.fetch!(endpoint2, :secret_key_base)

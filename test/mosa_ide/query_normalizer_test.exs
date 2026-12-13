@@ -1,6 +1,7 @@
 defmodule MosaIde.QueryNormalizerTest do
   use ExUnit.Case, async: true
 
+  alias MosaIde.PrologLexer
   alias MosaIde.QueryNormalizer
 
   describe "基本クエリの正規化" do
@@ -165,6 +166,59 @@ defmodule MosaIde.QueryNormalizerTest do
       assert {:ok, "X is 0'., Y = 1."} = QueryNormalizer.normalize("X is 0'., Y = 1")
       assert {:ok, "X = (+.), Y = (.+)."} = QueryNormalizer.normalize("X = (+.), Y = (.+)")
       assert {:ok, "X = 1."} = QueryNormalizer.normalize("X = 1.   % trailing\n/* block */\n  ")
+    end
+  end
+
+  describe "基数付き整数リテラル（<2..36>'<digits>）と全角空白の境界ケース" do
+    test "2..36 進数の基数付き整数リテラルを未閉じクォートと誤認せず正規化する" do
+      assert {:ok, "X is 16'ff."} = QueryNormalizer.normalize("X is 16'ff")
+      assert {:ok, "X is 16'FF."} = QueryNormalizer.normalize("X is 16'FF.")
+      assert {:ok, "X is 2'1010."} = QueryNormalizer.normalize("X is 2'1010.")
+      assert {:ok, "X is 8'77 + 36'zZ."} = QueryNormalizer.normalize("X is 8'77 + 36'zZ")
+      assert {:ok, "X is 16'ff+2'1010."} = QueryNormalizer.normalize("X is 16'ff+2'1010")
+      assert {:ok, "X is 02'10."} = QueryNormalizer.normalize("X is 02'10")
+      assert {:ok, "X is 10'123."} = QueryNormalizer.normalize("X is 10'123")
+      assert {:ok, "X is 16'ff."} = QueryNormalizer.normalize("X is 16'ff % 行末コメント")
+      assert {:ok, "X is 16'ff."} = QueryNormalizer.normalize("　X is 16'ff.　")
+      assert {:error, :multiple_goals} = QueryNormalizer.normalize("X is 16'ff. Y = 1.")
+    end
+
+    test "基数範囲外・無効桁・識別子末尾の数字＋クォートを誤って基数リテラルとみなさない" do
+      # 基数 10 に対して 'a' は無効桁のため通常アトムとして扱われる
+      assert {:ok, "X = 10'abc%'."} = QueryNormalizer.normalize("X = 10'abc%'")
+      # 識別子末尾や基数範囲外（1 / 37 / 916）では通常クォートとして扱う
+      assert {:ok, "X = foo16'abc%'."} = QueryNormalizer.normalize("X = foo16'abc%'")
+      assert {:ok, "X = 1'0'."} = QueryNormalizer.normalize("X = 1'0'")
+      assert {:ok, "X = 37'a'."} = QueryNormalizer.normalize("X = 37'a'")
+      assert {:ok, "X = 916'ff'."} = QueryNormalizer.normalize("X = 916'ff'")
+
+      # 基数 16 に対して 'g' は無効桁なので未閉じシングルクォートとして拒否される
+      assert {:error, :unterminated_quote} = QueryNormalizer.normalize("X is 16'gg")
+      assert {:error, :unterminated_quote} = QueryNormalizer.normalize("X is 16'")
+    end
+
+    test "PrologLexer の基数リテラル解析・レイアウト空白・文末ピリオド判定が期待通り動作する" do
+      assert {:ok, "16'ff", 255, "+1"} = PrologLexer.parse_radix_integer_literal("16'ff+1")
+      assert {:ok, "2'1010", 10, "."} = PrologLexer.parse_radix_integer_literal("2'1010.")
+      assert {:ok, "36'zZ", 1295, ""} = PrologLexer.parse_radix_integer_literal("36'zZ")
+      assert :nomatch = PrologLexer.parse_radix_integer_literal("0'a")
+      assert :nomatch = PrologLexer.parse_radix_integer_literal("1'0")
+      assert :nomatch = PrologLexer.parse_radix_integer_literal("37'1")
+      assert :nomatch = PrologLexer.parse_radix_integer_literal("10'abc")
+
+      assert PrologLexer.layout_char?(?\s)
+      assert PrologLexer.layout_char?(?\t)
+      assert PrologLexer.layout_char?(?\n)
+      assert PrologLexer.layout_char?(?\r)
+      assert PrologLexer.layout_char?(0x3000)
+      refute PrologLexer.layout_char?(?a)
+
+      assert PrologLexer.follows_full_stop?("")
+      assert PrologLexer.follows_full_stop?(" ")
+      assert PrologLexer.follows_full_stop?("\u3000")
+      assert PrologLexer.follows_full_stop?("% comment")
+      assert PrologLexer.follows_full_stop?("/* comment */")
+      refute PrologLexer.follows_full_stop?("5")
     end
   end
 end
