@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
@@ -23,22 +23,22 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Set up Elixir and Erlang/OTP
         id: beam
-        uses: erlef/setup-beam@v1
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           elixir-version: "1.18"
           otp-version: "27"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
       - name: Restore Mix dependencies and build cache
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             deps
@@ -53,8 +53,10 @@ jobs:
           mix local.hex --force --if-missing
           mix local.rebar --force --if-missing
 
-      - name: Fetch Mix dependencies
-        run: mix deps.get
+      - name: Fetch and verify Mix dependencies
+        run: |
+          mix deps.get --check-locked
+          mix deps.unlock --check-unused
 
       - name: Compile with warnings as errors
         run: mix compile --force --warnings-as-errors
@@ -69,7 +71,31 @@ jobs:
         run: mix assets.build
 
       - name: Run Elixir tests
-        run: mix test
+        shell: bash
+        run: |
+          set -uo pipefail
+          log_file="$(mktemp)"
+          trap 'rm -f "$log_file"' EXIT
+
+          mix test 2>&1 | tee "$log_file"
+          test_status=${PIPESTATUS[0]}
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Elixir Test Summary"
+              echo ""
+              summary_lines="$(grep -E '(Excluding tags:|tests?, [0-9]+ failures?|Result:|タグの結合テストをスキップします)' "$log_file" || true)"
+              if [ -n "$summary_lines" ]; then
+                echo '```text'
+                printf '%s\n' "$summary_lines"
+                echo '```'
+              else
+                echo "- テストサマリー行を取得できませんでした（終了コード: ${test_status}）。"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          exit "$test_status"
 
       - name: Run JavaScript unit tests
         run: node --test test/js/*.mjs

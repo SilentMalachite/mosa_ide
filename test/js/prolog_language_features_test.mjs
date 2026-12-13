@@ -9,6 +9,8 @@ import {
   resetCompletionState,
 } from "../../assets/js/prolog_completion.js"
 import {
+  DIAGNOSTICS_CLEARED_EVENT,
+  DIAGNOSTICS_CLEAR_REQUESTED_EVENT,
   DIAGNOSTICS_MARKER_OWNER,
   applyPrologDiagnostics,
   attachPrologLanguageFeatures,
@@ -767,10 +769,18 @@ test("診断マーカーの正規化・サロゲート境界保護・行ジャ�
       {
         source: "build",
         severity: "warning",
-        line: 99, // 最終行 L3 ("end_𠮷", UTF-16 長 6, maxCol 7) へクランプ
+        line: 4, // 末尾改行なしの EOF エラー（最終行 + 1）は最終行 L3 ("end_𠮷", UTF-16 長 6, maxCol 7) へ寄せる
         column: 999, // 行末サロゲート `𠮷` 1 文字分（col 5..7）へ後退
         end_column: null,
         message: "行末サロゲート警告",
+      },
+      {
+        source: "consult",
+        severity: "error",
+        line: 99, // 最終行 + 1 を超える行は編集後のコードと食い違うため破棄する
+        column: 1,
+        end_column: null,
+        message: "範囲外の行",
       },
     ],
     model,
@@ -936,6 +946,103 @@ test("診断マーカーの正規化・サロゲート境界保護・行ジャ�
       column: 4,
     })
   } finally {
+    resetCompletionState()
+    resetLanguageFeaturesState()
+    if (prevWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = prevWindow
+    }
+  }
+})
+
+test("編集によるクリア要求の受理前に届いた古い診断を破棄し、保留した診断・行ジャンプは期限切れで破棄すること", () => {
+  resetCompletionState()
+  resetLanguageFeaturesState()
+
+  const model = createMockModel(["a :- b.", "c :- d."].join("\n"))
+  const appliedLog = []
+  const monaco = {
+    MarkerSeverity: { Error: 8, Warning: 4 },
+    languages: {
+      getLanguages: () => [{ id: DEFAULT_LANGUAGE_ID }],
+      registerHoverProvider: () => ({ dispose() {} }),
+      registerDefinitionProvider: () => ({ dispose() {} }),
+    },
+    editor: {
+      setModelMarkers: (_m, _owner, markers) => appliedLog.push(markers),
+      setModelLanguage: () => {},
+    },
+  }
+
+  const listeners = new Map()
+  const prevWindow = globalThis.window
+  const realNow = Date.now
+  let fakeNow = 1_000_000
+  Date.now = () => fakeNow
+  globalThis.window = {
+    addEventListener: (type, fn) => {
+      listeners.set(type, [...(listeners.get(type) || []), fn])
+    },
+    removeEventListener: (type, fn) => {
+      listeners.set(
+        type,
+        (listeners.get(type) || []).filter((item) => item !== fn)
+      )
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of listeners.get(ev.type) || []) fn(ev)
+    },
+  }
+  const dispatch = (type, detail) =>
+    globalThis.window.dispatchEvent({ type, detail })
+  const marker = (message) => ({
+    markers: [{ source: "consult", severity: "error", line: 1, column: 1, message }],
+  })
+
+  try {
+    initPrologDiagnosticsListener()
+
+    // 1. マウント前に保留した診断・行ジャンプは、期限（5 秒）を過ぎると適用しない
+    dispatch("phx:prolog:diagnostics", marker("古い保留診断"))
+    dispatch("phx:prolog:reveal_line", { line: 2, column: 1 })
+    fakeNow += 5_000
+
+    const editorActions = { focused: 0 }
+    const editor = {
+      getModel: () => model,
+      onDidChangeModelContent: () => ({ dispose() {} }),
+      revealLineInCenter: () => {},
+      setPosition: () => {},
+      focus: () => {
+        editorActions.focused += 1
+      },
+    }
+    attachPrologLanguageFeatures({ monaco, editor })
+    assert.equal(appliedLog.length, 0)
+    assert.equal(editorActions.focused, 0)
+
+    // 2. クリア要求後、サーバー受理応答までに届いた非空の診断は破棄し、空配列（クリア）は適用する
+    dispatch(DIAGNOSTICS_CLEAR_REQUESTED_EVENT)
+    dispatch("phx:prolog:diagnostics", marker("編集前の実行結果"))
+    assert.equal(appliedLog.length, 0)
+    dispatch("phx:prolog:diagnostics", { markers: [] })
+    assert.deepEqual(appliedLog.at(-1), [])
+
+    // 3. 受理応答後に届いた診断（編集後の再実行結果）は適用する
+    dispatch(DIAGNOSTICS_CLEARED_EVENT)
+    dispatch("phx:prolog:diagnostics", marker("編集後の実行結果"))
+    assert.equal(appliedLog.at(-1)[0].message, "編集後の実行結果")
+
+    // 4. 受理応答が届かないままでも、上限時間を過ぎれば診断を再び受け付ける
+    dispatch(DIAGNOSTICS_CLEAR_REQUESTED_EVENT)
+    dispatch("phx:prolog:diagnostics", marker("抑止中"))
+    assert.equal(appliedLog.at(-1)[0].message, "編集後の実行結果")
+    fakeNow += 10_000
+    dispatch("phx:prolog:diagnostics", marker("再接続後"))
+    assert.equal(appliedLog.at(-1)[0].message, "再接続後")
+  } finally {
+    Date.now = realNow
     resetCompletionState()
     resetLanguageFeaturesState()
     if (prevWindow === undefined) {

@@ -26,8 +26,10 @@ defmodule MosaIde.DiagnosticParser do
   @ja_line_col_regex ~r/(\d+)\s*行目(?:\s*[、,：:\s]\s*(\d+)\s*列目?)?/u
   @other_pl_file_regex ~r/(?:^|[\s"'(\[\/\\])([A-Za-z0-9_.\-\p{L}]+\.pl)(?=$|[\s"'\)\]:,：])/u
   @warning_prefix_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:warning|警告|注意)(?:\b|\s*[:：\-])/iu
+  # ファイル名を伴わない `line N` / `N行目` を対象ファイルの行とみなすのは、構文エラー表記で始まる行に限定する
+  @implicit_syntax_error_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:(?:error|エラー)\s*[:：]\s*)?(?:syntax\s+error|構文エラー)/iu
 
-  @type source :: :consult | :test | :build
+  @type source :: :consult | :debug | :test | :build
   @type severity :: :error | :warning
 
   @type diagnostic :: %{
@@ -72,14 +74,46 @@ defmodule MosaIde.DiagnosticParser do
   def parse_consult(_other, _opts), do: []
 
   @doc """
+  `consult` 成功時の読み込み出力から、対象ファイルを明示した警告（`:warning`）だけを抽出します。
+
+  成功時の出力にはユーザープログラムの出力も混在しうるため、ファイル名を伴わない
+  `line N` 形式のフォールバック解析は行わず、エラー扱いの行も除外します。
+  """
+  @spec parse_consult_warnings(String.t() | term(), keyword()) :: [diagnostic()]
+  def parse_consult_warnings(output, opts \\ [])
+
+  def parse_consult_warnings(output, opts) when is_binary(output) and is_list(opts) do
+    config = build_config(opts)
+
+    output
+    |> normalize_lines()
+    |> Enum.flat_map(&parse_text_line(&1, :consult, config, false))
+    |> only_warnings()
+    |> finalize_diagnostics(config)
+  end
+
+  def parse_consult_warnings(_other, _opts), do: []
+
+  @doc """
   `MosaIde.TestRunner.run/2` の結果マップから対象ファイルの診断一覧を抽出します。
   """
   @spec parse_test_result(map() | term(), keyword()) :: [diagnostic()]
   def parse_test_result(result, opts \\ [])
 
-  def parse_test_result(%{status: :passed}, _opts), do: []
+  # 合格時も mosatest の警告（未使用変数など）は表示するため、警告だけを残す
+  def parse_test_result(%{status: :passed} = result, opts) when is_list(opts) do
+    result
+    |> do_parse_test_result(opts)
+    |> only_warnings()
+  end
 
   def parse_test_result(%{} = result, opts) when is_list(opts) do
+    do_parse_test_result(result, opts)
+  end
+
+  def parse_test_result(_other, _opts), do: []
+
+  defp do_parse_test_result(result, opts) do
     config = build_config(opts)
     failures = Map.get(result, :failures) || []
     unmatched_stderr = Map.get(result, :unmatched_stderr) || ""
@@ -104,17 +138,26 @@ defmodule MosaIde.DiagnosticParser do
     |> finalize_diagnostics(config)
   end
 
-  def parse_test_result(_other, _opts), do: []
-
   @doc """
   `MosaIde.Builder.build/2` の結果マップから対象ファイルの診断一覧を抽出します。
   """
   @spec parse_build_result(map() | term(), keyword()) :: [diagnostic()]
   def parse_build_result(result, opts \\ [])
 
-  def parse_build_result(%{status: :succeeded}, _opts), do: []
+  # ビルド成功時も mosac の警告は表示するため、警告だけを残す
+  def parse_build_result(%{status: :succeeded} = result, opts) when is_list(opts) do
+    result
+    |> do_parse_build_result(opts)
+    |> only_warnings()
+  end
 
   def parse_build_result(%{} = result, opts) when is_list(opts) do
+    do_parse_build_result(result, opts)
+  end
+
+  def parse_build_result(_other, _opts), do: []
+
+  defp do_parse_build_result(result, opts) do
     config = build_config(opts)
     diagnostics = Map.get(result, :diagnostics) || []
     unmatched_stderr = Map.get(result, :unmatched_stderr) || ""
@@ -138,8 +181,6 @@ defmodule MosaIde.DiagnosticParser do
     (from_diagnostics ++ from_stderr)
     |> finalize_diagnostics(config)
   end
-
-  def parse_build_result(_other, _opts), do: []
 
   @doc """
   診断構造体リストを LiveView `push_event` 向けの JSON 互換マーカー配列へ変換します。
@@ -181,9 +222,21 @@ defmodule MosaIde.DiagnosticParser do
 
     %{
       filename: filename,
+      inline_location_regex: build_inline_location_regex(filename),
       max_diagnostics: max_diagnostics,
       max_message_chars: max_message_chars
     }
+  end
+
+  # 行頭に前置句がある `…: main.pl:L:C: msg` 形式を拾うため、対象ファイル名を明示した行内検索用の正規表現を組み立てる。
+  # ファイル名の直前は行頭・空白・引用符・括弧・パス区切りに限定し、`foo_main.pl` 等の類似名を除外する。
+  defp build_inline_location_regex(filename) do
+    Regex.compile!(
+      "(?:^|[\\s\"'(\\[])((?:[A-Za-z]:)?(?:[^\\s\"'()\\[\\]:：]*[\\/\\\\])?" <>
+        Regex.escape(filename) <>
+        ")[\"']?:(\\d+)(?::(\\d+)(?:-(\\d+))?)?[:：]\\s*(.*)$",
+      "u"
+    )
   end
 
   defp normalize_lines(binary) when is_binary(binary) do
@@ -249,16 +302,52 @@ defmodule MosaIde.DiagnosticParser do
               :nomatch -> []
             end
           else
-            []
+            if prefix_phrase_token?(path_token, config.filename) do
+              parse_inline_or_implicit(line, source, config, allow_implicit_file?)
+            else
+              []
+            end
           end
 
         nil ->
-          if allow_implicit_file? and not mentions_other_pl_file?(line, config.filename) do
-            parse_fallback_line_pattern(line, source, config)
-          else
-            []
-          end
+          parse_inline_or_implicit(line, source, config, allow_implicit_file?)
       end
+    end
+  end
+
+  # 行頭固定の正規表現が「前置句（空白を含む語句）」をパスとして捕捉した場合のみ行内検索へ回す。
+  # `lists.pl:42:3: ... main.pl:14:1` のように他ファイルが発生源の行は引き続き除外する。
+  defp prefix_phrase_token?(path_token, target_filename) do
+    String.match?(path_token, ~r/\s/u) and
+      not mentions_other_pl_file?(path_token, target_filename)
+  end
+
+  defp parse_inline_or_implicit(line, source, config, allow_implicit_file?) do
+    case Regex.run(config.inline_location_regex, line) do
+      [_full, _path_token, line_str, col_str, end_col_str, raw_msg] ->
+        severity_hint = detect_severity_from_line_prefix(line, raw_msg)
+
+        case build_diagnostic(
+               source,
+               line_str,
+               col_str,
+               end_col_str,
+               raw_msg,
+               line,
+               config,
+               severity_hint
+             ) do
+          {:ok, diag} -> [diag]
+          :nomatch -> []
+        end
+
+      nil ->
+        if allow_implicit_file? and Regex.match?(@implicit_syntax_error_regex, line) and
+             not mentions_other_pl_file?(line, config.filename) do
+          parse_fallback_line_pattern(line, source, config)
+        else
+          []
+        end
     end
   end
 
@@ -414,6 +503,10 @@ defmodule MosaIde.DiagnosticParser do
     else
       String.slice(message, 0, max_chars - 3) <> "..."
     end
+  end
+
+  defp only_warnings(diagnostics) do
+    Enum.filter(diagnostics, &(&1.severity == :warning))
   end
 
   defp finalize_diagnostics(diagnostics, config) do

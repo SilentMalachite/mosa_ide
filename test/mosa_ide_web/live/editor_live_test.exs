@@ -2988,14 +2988,14 @@ defmodule MosaIdeWeb.EditorLiveTest do
         render_click(view, "switch_tab", %{"tab" => tab_str})
       end
 
-      # 1. デバッガタブの clear_debug で :consult 診断が消去されること
+      # 1. デバッガタブの clear_debug で :debug 診断が消去されること
       assert inject_diag.("debug", %{
                debug_phase: :error,
                debug_busy?: false,
                debug_error: "読み込み失敗",
                diagnostics: [
                  %{
-                   source: :consult,
+                   source: :debug,
                    severity: :error,
                    line: 2,
                    column: 5,
@@ -3146,7 +3146,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
         |> Phoenix.Component.assign(:debug_busy?, true)
         |> Phoenix.Component.assign(:diagnostics, [
           %{
-            source: :consult,
+            source: :debug,
             severity: :error,
             line: 5,
             column: 1,
@@ -3226,6 +3226,133 @@ defmodule MosaIdeWeb.EditorLiveTest do
           assert done.assigns.diagnostics == current.assigns.diagnostics
         end
       end
+    end
+
+    test "診断をソースごとに保持し、成功時は自ソース分だけ差し替えて警告は表示すること", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      build_diag = %{
+        source: :build,
+        severity: :error,
+        line: 5,
+        column: 1,
+        end_column: nil,
+        message: "build err"
+      }
+
+      test_diag = %{
+        source: :test,
+        severity: :error,
+        line: 7,
+        column: 1,
+        end_column: nil,
+        message: "test err"
+      }
+
+      socket =
+        :sys.get_state(view.pid).socket
+        |> Phoenix.Component.assign(
+          run_seq: 1,
+          test_run_seq: 1,
+          debug_run_seq: 1,
+          build_run_seq: 1,
+          status: :running,
+          test_status: :running,
+          debug_busy?: true,
+          build_status: :running,
+          diagnostics: [build_diag, test_diag]
+        )
+
+      sources_and_lines = fn sock ->
+        Enum.map(sock.assigns.diagnostics, &{&1.source, &1.severity, &1.line})
+      end
+
+      # 1. consult 成功時はビルド・テストの診断を残し、対象ファイルを明示した警告だけ追加する
+      consult_output =
+        "Warning: main.pl:2:1: singleton variable X\nmain.pl:3:1: not a warning\nuser output line 9"
+
+      {:noreply, ran} =
+        MosaIdeWeb.EditorLive.handle_async(
+          :run_execution,
+          {:ok, {1, {:ok, consult_output, "true."}}},
+          socket
+        )
+
+      assert sources_and_lines.(ran) == [
+               {:consult, :warning, 2},
+               {:build, :error, 5},
+               {:test, :error, 7}
+             ]
+
+      # 2. テスト合格時は :test の古いエラーだけを警告で差し替える
+      passed = %{status: :passed, failures: [], unmatched_stderr: "Warning: main.pl:4:2: unused"}
+
+      {:noreply, tested} =
+        MosaIdeWeb.EditorLive.handle_async(:run_tests, {:ok, {1, {:ok, passed}}}, ran)
+
+      assert sources_and_lines.(tested) == [
+               {:consult, :warning, 2},
+               {:test, :warning, 4},
+               {:build, :error, 5}
+             ]
+
+      # 3. ビルド成功時は :build の診断だけを消す
+      {:noreply, built} =
+        MosaIdeWeb.EditorLive.handle_async(
+          :run_build,
+          {:ok, {1, {:ok, MosaIde.Builder.parse_output(0, "", "")}}},
+          tested
+        )
+
+      assert sources_and_lines.(built) == [{:consult, :warning, 2}, {:test, :warning, 4}]
+
+      # 4. デバッガの読み込み失敗は :debug として追加され、出力タブのクリアでは消えない
+      {:noreply, debugged} =
+        MosaIdeWeb.EditorLive.handle_async(
+          :run_debug,
+          {:ok, {1, :start, {:error, {:consult_failed, "main.pl:3:5: syntax error"}}}},
+          built
+        )
+
+      assert {:debug, :error, 3} in sources_and_lines.(debugged)
+
+      {:noreply, output_cleared} =
+        MosaIdeWeb.EditorLive.handle_event("clear_output", %{}, debugged)
+
+      assert sources_and_lines.(output_cleared) == [{:debug, :error, 3}, {:test, :warning, 4}]
+
+      # 5. 同じ読み込み経路であるクエリ実行が成功すると :debug の読み込み診断も消える
+      {:noreply, rerun} =
+        MosaIdeWeb.EditorLive.handle_async(
+          :run_execution,
+          {:ok, {1, {:ok, "", "true."}}},
+          output_cleared
+        )
+
+      assert sources_and_lines.(rerun) == [{:test, :warning, 4}]
+
+      # 6. デバッガのクリアは :debug だけを対象とし、:consult 診断を消さない
+      consult_diag = %{
+        source: :consult,
+        severity: :error,
+        line: 1,
+        column: 1,
+        end_column: nil,
+        message: "consult err"
+      }
+
+      {:noreply, debug_cleared} =
+        MosaIdeWeb.EditorLive.handle_event(
+          "clear_debug",
+          %{},
+          Phoenix.Component.assign(rerun,
+            debug_busy?: false,
+            debug_phase: :error,
+            diagnostics: [consult_diag]
+          )
+        )
+
+      assert debug_cleared.assigns.diagnostics == [consult_diag]
     end
 
     @tag :requires_mosa

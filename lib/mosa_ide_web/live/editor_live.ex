@@ -31,6 +31,8 @@ defmodule MosaIdeWeb.EditorLive do
   @max_trace_entries 200
   @max_debug_output_lines 200
   @editor_storage_key "mosa_ide:editor:main.pl"
+  # 同じ consult 経路で main.pl を読み込む診断ソース（クエリ実行・デバッガ）
+  @consult_family_sources [:consult, :debug]
 
   @debug_step_commands %{
     "creep" => :creep,
@@ -204,6 +206,7 @@ defmodule MosaIdeWeb.EditorLive do
       |> assign(:build_run_seq, 0)
       |> assign(:pending_build_artifact_token, nil)
       |> assign(:diagnostics, [])
+      |> assign(:invalidated_runs, %{})
       |> stream(:outputs, [], dom_id: &"output-entry-#{&1.id}")
 
     # 静的レンダリング（connected? == false）では外部プロセスを起動せず、WebSocket 接続後のみセッションを開始する
@@ -632,13 +635,20 @@ defmodule MosaIdeWeb.EditorLive do
               bar.hidden = true
             }
 
+            // 最初の編集やファイル読込で診断クリアを要求する。サーバーが受理するまでの間に届く
+            // 古い診断を破棄できるよう、先に言語機能側へ要求開始を通知する。
+            this.requestDiagnosticsClear = () => {
+              window.dispatchEvent(new CustomEvent("mosa:diagnostics-clear-requested"))
+              this.pushEvent("clear_editor_diagnostics", {})
+            }
+
             // 実行直後は診断バーがなくても、最初の編集で処理中の診断を無効化する。
             this.invalidateDiagnosticsOnEdit = () => {
               const diagBar = document.getElementById("editor-diagnostics-bar")
               if (!this.submittedSinceEdit && (!diagBar || diagBar.dataset.clearing === "true")) return
               this.submittedSinceEdit = false
               if (diagBar) diagBar.dataset.clearing = "true"
-              this.pushEvent("clear_editor_diagnostics", {})
+              this.requestDiagnosticsClear()
             }
 
             this.applyLoadedCode = (nextCode) => {
@@ -742,7 +752,7 @@ defmodule MosaIdeWeb.EditorLive do
               window.dispatchEvent(
                 new CustomEvent("phx:prolog:diagnostics", { detail: { markers: [] } })
               )
-              this.pushEvent("clear_editor_diagnostics", {})
+              this.requestDiagnosticsClear()
               this.showFileStatus(`${fileName} を読み込みました。`, false)
             }
 
@@ -1220,7 +1230,7 @@ defmodule MosaIdeWeb.EditorLive do
           |> assign(:query_form, to_form(%{"expression" => preset.query}, as: :query))
           |> assign(:debug_form, to_form(%{"expression" => preset.query}, as: :debug))
           |> invalidate_running_diagnostics()
-          |> clear_diagnostics()
+          |> clear_all_diagnostics()
           |> push_event("prolog:load_preset", %{
             id: preset.id,
             label: preset.label,
@@ -1239,11 +1249,15 @@ defmodule MosaIdeWeb.EditorLive do
   def handle_event("clear_editor_diagnostics", _params, socket) do
     socket = invalidate_running_diagnostics(socket)
 
-    if socket.assigns.diagnostics != [] do
-      {:noreply, clear_diagnostics(socket)}
-    else
-      {:noreply, socket}
-    end
+    socket =
+      if socket.assigns.diagnostics != [] do
+        clear_all_diagnostics(socket)
+      else
+        socket
+      end
+
+    # クライアントはこの受理応答が届くまで、それ以前に送出された古い診断を破棄する
+    {:noreply, push_event(socket, "prolog:diagnostics_cleared", %{})}
   end
 
   def handle_event("start_debug", %{"debug" => debug_params}, socket) when is_map(debug_params) do
@@ -1297,7 +1311,7 @@ defmodule MosaIdeWeb.EditorLive do
        |> assign(:debug_goal_stack, [])
        |> assign(:debug_output_lines, [])
        |> assign(:debug_error, nil)
-       |> clear_diagnostics_for_source(:consult)}
+       |> clear_diagnostics_for_source(:debug)}
     end
   end
 
@@ -1382,7 +1396,7 @@ defmodule MosaIdeWeb.EditorLive do
       |> stream(:outputs, [], reset: true)
       |> assign(:has_outputs?, false)
       |> assign(:running_query, nil)
-      |> clear_diagnostics()
+      |> clear_all_diagnostics()
 
     socket =
       if is_pid(socket.assigns.session_pid) do
@@ -1439,9 +1453,14 @@ defmodule MosaIdeWeb.EditorLive do
               "[読み込み出力]\n#{consult_output}\n\n#{query_output}"
             end
 
+          # consult 成功時は同じ読み込み経路であるデバッガの読み込み診断も古くなるため差し替え、警告のみ表示する
           socket
           |> append_output(%{kind: :info, query: query_label, body: body})
-          |> clear_diagnostics(:run_seq)
+          |> replace_diagnostics(
+            @consult_family_sources,
+            DiagnosticParser.parse_consult_warnings(consult_output),
+            :run_seq
+          )
 
         {:error, {:consult_failed, message} = reason} ->
           socket
@@ -1450,7 +1469,7 @@ defmodule MosaIdeWeb.EditorLive do
             query: query_label,
             body: format_execution_error(reason)
           })
-          |> push_diagnostics(DiagnosticParser.parse_consult(message), :run_seq)
+          |> replace_diagnostics(:consult, DiagnosticParser.parse_consult(message), :run_seq)
 
         {:error, reason} ->
           socket
@@ -1459,7 +1478,7 @@ defmodule MosaIdeWeb.EditorLive do
             query: query_label,
             body: format_execution_error(reason)
           })
-          |> clear_diagnostics(:run_seq)
+          |> clear_diagnostics_for_source(:consult, :run_seq)
       end
 
     {:noreply,
@@ -1522,7 +1541,11 @@ defmodule MosaIdeWeb.EditorLive do
           |> assign(:test_status, ui_result.status)
           |> assign(:test_result, ui_result)
           |> assign(:test_error, nil)
-          |> push_diagnostics(DiagnosticParser.parse_test_result(test_result), :test_run_seq)
+          |> replace_diagnostics(
+            :test,
+            DiagnosticParser.parse_test_result(test_result),
+            :test_run_seq
+          )
 
         {:error, reason} ->
           socket
@@ -1569,7 +1592,13 @@ defmodule MosaIdeWeb.EditorLive do
         %{assigns: %{debug_run_seq: seq}} = socket
       ) do
     socket = apply_debug_step_result(socket, op, step_result)
-    socket = if op == :start, do: clear_diagnostics(socket, :debug_run_seq), else: socket
+
+    # デバッガの読み込み成功時は、同じ読み込み経路の診断（デバッガ・クエリ実行）だけを消去する
+    socket =
+      if op == :start,
+        do: replace_diagnostics(socket, @consult_family_sources, [], :debug_run_seq),
+        else: socket
+
     {:noreply, socket}
   end
 
@@ -1581,7 +1610,11 @@ defmodule MosaIdeWeb.EditorLive do
     {:noreply,
      socket
      |> apply_debug_step_error(reason)
-     |> push_diagnostics(DiagnosticParser.parse_consult(message), :debug_run_seq)}
+     |> replace_diagnostics(
+       :debug,
+       message |> DiagnosticParser.parse_consult() |> tag_diagnostics_source(:debug),
+       :debug_run_seq
+     )}
   end
 
   def handle_async(
@@ -1593,7 +1626,7 @@ defmodule MosaIdeWeb.EditorLive do
 
     socket =
       if op == :start,
-        do: clear_diagnostics_for_source(socket, :consult, :debug_run_seq),
+        do: clear_diagnostics_for_source(socket, :debug, :debug_run_seq),
         else: socket
 
     {:noreply, socket}
@@ -1608,7 +1641,7 @@ defmodule MosaIdeWeb.EditorLive do
        |> assign(:debug_busy?, false)
        |> assign(:debug_phase, :error)
        |> assign(:debug_error, "デバッグ処理中に予期しないエラーが発生しました。")
-       |> clear_diagnostics_for_source(:consult, :debug_run_seq)}
+       |> clear_diagnostics_for_source(:debug, :debug_run_seq)}
     else
       {:noreply, socket}
     end
@@ -1663,7 +1696,11 @@ defmodule MosaIdeWeb.EditorLive do
           |> assign(:build_result, ui_result)
           |> assign(:build_error, nil)
           |> assign(:pending_build_artifact_token, nil)
-          |> push_diagnostics(DiagnosticParser.parse_build_result(build_result), :build_run_seq)
+          |> replace_diagnostics(
+            :build,
+            DiagnosticParser.parse_build_result(build_result),
+            :build_run_seq
+          )
 
         {:error, reason} ->
           _ = maybe_delete_token(pending_token)
@@ -2511,7 +2548,7 @@ defmodule MosaIdeWeb.EditorLive do
     if was_busy? do
       socket
       |> cancel_async(:run_debug)
-      |> clear_diagnostics_for_source(:consult, :debug_run_seq)
+      |> clear_diagnostics_for_source(:debug, :debug_run_seq)
       |> update(:debug_run_seq, &(&1 + 1))
     else
       socket
@@ -2822,30 +2859,49 @@ defmodule MosaIdeWeb.EditorLive do
     assign(socket, :invalidated_runs, runs)
   end
 
-  defp push_diagnostics(socket, diagnostics, run_key) do
-    if run_key && get_in(socket.assigns, [:invalidated_runs, run_key]) == socket.assigns[run_key] do
+  defp diagnostics_invalidated?(socket, run_key) do
+    run_key != nil and
+      get_in(socket.assigns, [:invalidated_runs, run_key]) == socket.assigns[run_key]
+  end
+
+  # 診断はソース（:consult / :debug / :test / :build）ごとに管理する。
+  # 指定ソースの診断だけを差し替え、他ソースの診断は保持したまま全件を送信する。
+  defp replace_diagnostics(socket, sources, diagnostics, run_key) do
+    sources = List.wrap(sources)
+
+    if diagnostics_invalidated?(socket, run_key) do
       socket
     else
-      markers = DiagnosticParser.to_monaco_markers(diagnostics)
+      current = socket.assigns[:diagnostics] || []
+      kept = Enum.reject(current, &(&1.source in sources))
 
-      socket
-      |> assign(:diagnostics, diagnostics)
-      |> push_event("prolog:diagnostics", %{markers: markers})
+      # 消す対象も追加対象もない場合は、不要な push_event を送らない
+      if kept == current and diagnostics == [] do
+        socket
+      else
+        merged = Enum.sort_by(kept ++ diagnostics, &{&1.line, &1.column || 0})
+        put_diagnostics(socket, merged)
+      end
     end
   end
 
-  defp clear_diagnostics(socket, run_key \\ nil) do
-    push_diagnostics(socket, [], run_key)
+  # 編集・プリセット切替・セッションリセット時は全ソースを消去し、クライアントへ確実に通知する
+  defp clear_all_diagnostics(socket), do: put_diagnostics(socket, [])
+
+  defp put_diagnostics(socket, diagnostics) do
+    socket
+    |> assign(:diagnostics, diagnostics)
+    |> push_event("prolog:diagnostics", %{
+      markers: DiagnosticParser.to_monaco_markers(diagnostics)
+    })
   end
 
   defp clear_diagnostics_for_source(socket, source, run_key \\ nil) do
-    diagnostics = socket.assigns[:diagnostics] || []
+    replace_diagnostics(socket, source, [], run_key)
+  end
 
-    if Enum.any?(diagnostics, &(&1.source == source)) do
-      clear_diagnostics(socket, run_key)
-    else
-      socket
-    end
+  defp tag_diagnostics_source(diagnostics, source) do
+    Enum.map(diagnostics, &%{&1 | source: source})
   end
 
   defp parse_reveal_position(params) when is_map(params) do

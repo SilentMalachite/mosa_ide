@@ -111,6 +111,81 @@ defmodule MosaIde.DiagnosticParserTest do
              ]
     end
 
+    test "ファイル名を伴わない line N / N行目 は構文エラー表記で始まる行に限定し、一般メッセージを誤抽出しない" do
+      input = """
+      library lists, line 40: oops
+      goal failed at line 3
+      読み込み中: 5行目 で処理しました
+      mosa: syntax error at line 6: unexpected end of file
+      Error: syntax error, line 7 column 2
+      エラー: 構文エラー 8行目
+      """
+
+      assert DiagnosticParser.parse_consult(input)
+             |> Enum.map(&{&1.line, &1.column}) == [{6, nil}, {7, 2}, {8, nil}]
+
+      # test / build の stderr ではファイル名省略表記を一切解釈しない
+      assert DiagnosticParser.parse_test_result(%{
+               status: :failed,
+               failures: [],
+               unmatched_stderr: "syntax error at line 2"
+             }) == []
+    end
+
+    test "行頭に前置句がある main.pl:L:C: 形式を行内から抽出し、類似名・他ファイルは除外する" do
+      input = """
+      Syntax error: main.pl:3:5: bad token
+      Warning in consult: /tmp/work/main.pl:4: singleton variable X
+      [load] main.pl:9:1-4: missing period
+      while loading "main.pl":11:2: operator expected
+      note: foo_main.pl:12:1: similar name
+      note: main.pl.bak:13:1: backup
+      lists.pl:42:3: error near main.pl:14:1: nested
+      at 12:30: unrelated time
+      """
+
+      assert DiagnosticParser.parse_consult(input) == [
+               %{
+                 source: :consult,
+                 severity: :error,
+                 line: 3,
+                 column: 5,
+                 end_column: nil,
+                 message: "bad token"
+               },
+               %{
+                 source: :consult,
+                 severity: :warning,
+                 line: 4,
+                 column: nil,
+                 end_column: nil,
+                 message: "singleton variable X"
+               },
+               %{
+                 source: :consult,
+                 severity: :error,
+                 line: 9,
+                 column: 1,
+                 end_column: 4,
+                 message: "missing period"
+               },
+               %{
+                 source: :consult,
+                 severity: :error,
+                 line: 11,
+                 column: 2,
+                 end_column: nil,
+                 message: "operator expected"
+               }
+             ]
+
+      # 成功時の警告抽出でも行内のファイル名明示形式を扱えること
+      assert [%{severity: :warning, line: 4}] =
+               DiagnosticParser.parse_consult_warnings(
+                 "Warning in consult: main.pl:4: singleton variable X\nSyntax error: main.pl:3:5: bad"
+               )
+    end
+
     test "main.pl 以外のファイル（標準ライブラリや類似名ファイル）を確実に除外する" do
       input = """
       lists.pl:42:3: ライブラリ内エラー

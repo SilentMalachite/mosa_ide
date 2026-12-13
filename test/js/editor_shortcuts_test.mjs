@@ -738,3 +738,122 @@ test("initEditorShortcuts はクエリ入力欄での Cmd/Ctrl+Enter・IME 抑�
   assert.equal(dom.doc.listenerCount("submit"), 0)
   assert.equal(editor.listenerCount(), 0)
 })
+
+test("IME 変換中の submit は抑止し、compositionend 直後のクリック等による submit は許可する", (t) => {
+  const win = createFakeEventTarget()
+  const dom = createFakeDom({ queryValue: "先祖(太郎, Who)." })
+  const storage = createMemoryStorage()
+  let currentTime = 2000
+
+  const controller = initEditorShortcuts({
+    win,
+    doc: dom.doc,
+    storage,
+    now: () => currentTime,
+  })
+  t.after(resetEditorShortcutsState)
+
+  // 変換中の submit は二重防御で抑止され、履歴にも記録されない
+  dom.doc.dispatchEvent(
+    createFakeEvent("compositionstart", { target: dom.queryInput })
+  )
+  const submitWhileComposing = createFakeEvent("submit", { target: dom.form })
+  dom.doc.dispatchEvent(submitWhileComposing)
+  assert.equal(submitWhileComposing.defaultPrevented, true)
+  assert.equal(submitWhileComposing.propagationStopped, true)
+  assert.equal(submitWhileComposing.immediatePropagationStopped, true)
+  assert.deepEqual(controller.history.getEntries(), [])
+
+  // 変換中に実行ボタンを押した場合（blur → compositionend → 50ms 以内の submit）は送信を許可する
+  dom.doc.dispatchEvent(
+    createFakeEvent("compositionend", { target: dom.queryInput })
+  )
+  currentTime += 10
+
+  // 同じ 50ms ガード時間内の keydown Enter は引き続き誤送信を抑止する
+  const enterAfterCompositionEnd = createFakeEvent("keydown", {
+    target: dom.queryInput,
+    key: "Enter",
+    isComposing: false,
+  })
+  dom.doc.dispatchEvent(enterAfterCompositionEnd)
+  assert.equal(enterAfterCompositionEnd.defaultPrevented, true)
+
+  // 一方で、実行ボタンクリック由来の submit 自体は抑止せず履歴にも保存する
+  const submitAfterCompositionEnd = createFakeEvent("submit", { target: dom.form })
+  dom.doc.dispatchEvent(submitAfterCompositionEnd)
+  assert.equal(submitAfterCompositionEnd.defaultPrevented, false)
+  assert.equal(submitAfterCompositionEnd.propagationStopped, false)
+  assert.deepEqual(controller.history.getEntries(), ["先祖(太郎, Who)."])
+})
+
+test("キーのオートリピート（event.repeat）による二重送信を抑止し、履歴移動は維持する", (t) => {
+  const win = createFakeEventTarget()
+  const dom = createFakeDom({ queryValue: "parent(alice, Who)." })
+  const storage = createMemoryStorage({
+    [DEFAULT_QUERY_HISTORY_STORAGE_KEY]: JSON.stringify(["first(X).", "second(Y)."]),
+  })
+
+  initEditorShortcuts({ win, doc: dom.doc, storage })
+  t.after(resetEditorShortcutsState)
+
+  const editor = createFakeMonacoEditor("parent(alice, bob).")
+  win.dispatchEvent(
+    createFakeEvent("lme:editor_mounted", {
+      target: {
+        closest: (selector) => (selector.includes("#prolog-editor-container") ? {} : null),
+      },
+      detail: { editor: { standalone_code_editor: editor } },
+    })
+  )
+
+  // 1) Monaco の Cmd/Ctrl+Enter 長押し（repeat: true）は改行挿入を防ぎつつ再送信しない
+  const monacoRepeat = createFakeEvent("keydown", {
+    browserEvent: { key: "Enter", metaKey: true, repeat: true, isComposing: false },
+  })
+  editor.triggerKeyDown(monacoRepeat)
+  assert.equal(monacoRepeat.defaultPrevented, true)
+  assert.equal(monacoRepeat.propagationStopped, true)
+  assert.equal(dom.submittedCalls.length, 0)
+
+  // 2) クエリ入力欄の Cmd/Ctrl+Enter 長押し（repeat: true）は既定動作を防ぎつつ送信しない
+  const queryShortcutRepeat = createFakeEvent("keydown", {
+    target: dom.queryInput,
+    key: "Enter",
+    ctrlKey: true,
+    repeat: true,
+    isComposing: false,
+  })
+  dom.doc.dispatchEvent(queryShortcutRepeat)
+  assert.equal(queryShortcutRepeat.defaultPrevented, true)
+  assert.equal(dom.submittedCalls.length, 0)
+
+  // 3) クエリ入力欄の通常 Enter 長押し（repeat: true）はデフォルト送信を抑止する
+  const queryPlainEnterRepeat = createFakeEvent("keydown", {
+    target: dom.queryInput,
+    key: "Enter",
+    repeat: true,
+    isComposing: false,
+  })
+  dom.doc.dispatchEvent(queryPlainEnterRepeat)
+  assert.equal(queryPlainEnterRepeat.defaultPrevented, true)
+
+  // 4) 履歴移動（ArrowUp / ArrowDown）は repeat: true でも連続移動できる
+  const upRepeat1 = createFakeEvent("keydown", {
+    target: dom.queryInput,
+    key: "ArrowUp",
+    repeat: true,
+  })
+  dom.doc.dispatchEvent(upRepeat1)
+  assert.equal(upRepeat1.defaultPrevented, true)
+  assert.equal(dom.queryInput.value, "second(Y).")
+
+  const upRepeat2 = createFakeEvent("keydown", {
+    target: dom.queryInput,
+    key: "ArrowUp",
+    repeat: true,
+  })
+  dom.doc.dispatchEvent(upRepeat2)
+  assert.equal(upRepeat2.defaultPrevented, true)
+  assert.equal(dom.queryInput.value, "first(X).")
+})

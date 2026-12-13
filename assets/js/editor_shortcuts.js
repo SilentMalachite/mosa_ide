@@ -17,6 +17,11 @@ function getBrowserEvent(event) {
   return event?.browserEvent || event || null
 }
 
+function isRepeatKeyEvent(event) {
+  const browserEvent = getBrowserEvent(event)
+  return Boolean(browserEvent?.repeat || event?.repeat)
+}
+
 function isEnterKey(event, monacoEnterKeyCode) {
   const browserEvent = getBrowserEvent(event)
   if (!browserEvent) return false
@@ -439,6 +444,7 @@ export function attachEditorShortcuts(editor, options = {}) {
 
     event.preventDefault?.()
     event.stopPropagation?.()
+    if (isRepeatKeyEvent(event)) return
     submitQueryForm({ doc, editor, formId, runButtonId, codeInputId })
   })
 
@@ -579,6 +585,7 @@ export function initEditorShortcuts(options = {}) {
 
     if (isRunShortcutKeyEvent(event, queryIme)) {
       event.preventDefault?.()
+      if (isRepeatKeyEvent(event)) return
       submitQueryForm({
         doc,
         editor: activeEditorBinding?.editor || null,
@@ -590,7 +597,10 @@ export function initEditorShortcuts(options = {}) {
     }
 
     if (isPlainEnterKeyEvent(event)) {
-      if (isQuerySubmissionDisabled(doc, { runButtonId })) {
+      if (
+        isRepeatKeyEvent(event) ||
+        isQuerySubmissionDisabled(doc, { runButtonId })
+      ) {
         event.preventDefault?.()
       }
       return
@@ -619,10 +629,12 @@ export function initEditorShortcuts(options = {}) {
     if (event?.target?.id !== formId) return
 
     // 実行中または IME 変換中のフォーム送信を二重防御で抑止する
+    // 変換確定直後の時間ガードは keydown の Enter 誤送信のみに限定し、
+    // 変換確定（blur）直後の実行ボタンクリックによる submit は妨げない
     // LiveView の window bubble リスナーへ到達しないよう伝播も止める
     if (
       isQuerySubmissionDisabled(doc, { runButtonId }) ||
-      isImeComposingEvent(event, queryIme)
+      isImeComposingEvent(event, { isComposing: queryIme.isComposing === true })
     ) {
       event.preventDefault?.()
       event.stopPropagation?.()

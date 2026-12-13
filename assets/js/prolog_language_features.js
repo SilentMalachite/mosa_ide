@@ -25,6 +25,9 @@ import {
 } from "./prolog_completion.js"
 
 export const DIAGNOSTICS_MARKER_OWNER = "mosa-ide-diagnostics"
+// 編集による診断クリア要求（フックが送出）と、サーバーからの受理応答イベント名
+export const DIAGNOSTICS_CLEAR_REQUESTED_EVENT = "mosa:diagnostics-clear-requested"
+export const DIAGNOSTICS_CLEARED_EVENT = "phx:prolog:diagnostics_cleared"
 
 const MAX_ARITY_LOOKAHEAD_LINES = 30
 const MAX_ARITY_LOOKAHEAD_CHARS = 16_384
@@ -32,6 +35,10 @@ const MAX_USER_DEFINITIONS = 2_000
 const MAX_HOVER_ENTRIES = 6
 const MAX_SIGNATURE_PREVIEW_CHARS = 120
 const MAX_USER_CLAUSE_PREVIEWS = 3
+// マウント前に保留した診断・行ジャンプの有効期限（これを過ぎたものは破棄する）
+const PENDING_DIAGNOSTICS_TTL_MS = 5_000
+// クリア受理応答が届かない場合（再接続等）に診断を永久に抑止しないための上限
+const CLEAR_ACK_TIMEOUT_MS = 10_000
 
 // ホバー対象から除外する純粋区切り・構文記号
 const NON_HOVER_SYMBOLS = new Set([".", ",", ";", ":", ":-", "-->", "?-", "|"])
@@ -42,8 +49,14 @@ const activeStates = new Set()
 let registeredWindow = null
 let globalDiagnosticsListener = null
 let globalRevealListener = null
+let globalClearRequestedListener = null
+let globalClearedListener = null
 let pendingRawMarkers = null
+let pendingRawMarkersAt = 0
 let pendingRevealPayload = null
+let pendingRevealAt = 0
+let pendingClearAcks = 0
+let clearRequestedAt = 0
 
 /**
  * UTF-16 インデックスがサロゲートペアの下位サロゲートを指している場合、上位サロゲート先頭へ補正する。
@@ -428,14 +441,8 @@ export function extractPredicateTargetAtPosition(model, position) {
     return null
   }
 
-  // カーソル自体がトークン途中にある場合も、現在位置がコメント・クォート内なら抑止
-  const boundedAtCursor = readTextBeforeCursorBounded(model, position)
-  if (
-    boundedAtCursor.text === null ||
-    isInsideCommentOrQuote(boundedAtCursor.text)
-  ) {
-    return null
-  }
+  // トークン先頭からカーソルまでは識別子文字またはブロックコメント境界を含まない記号文字だけであり、
+  // この区間でコメント・クォート状態は変化しない。全文走査の二重実行を避けるため再判定しない。
 
   const beforeToken = lineContent.slice(0, token.startIdx)
   let moduleName = null
@@ -811,6 +818,11 @@ export function normalizeDiagnosticsToMonacoMarkers(rawMarkers, model, monaco) {
     const message = typeof raw.message === "string" ? raw.message.trim() : ""
     if (message === "") continue
 
+    // 末尾改行なしの EOF エラー（最終行 + 1）だけ最終行へ寄せ、それより先の行は
+    // 編集後のコードと食い違う診断とみなして破棄する（無関係な行へ波線を出さない）
+    const rawLine = Number(raw.line ?? 1)
+    if (Number.isFinite(rawLine) && rawLine > lineCount + 1) continue
+
     const lineNumber = clampInteger(raw.line ?? 1, 1, lineCount)
     const lineContent =
       typeof model.getLineContent === "function"
@@ -898,6 +910,21 @@ function isLiveEditor(editor) {
   return true
 }
 
+// 編集によるクリア要求をサーバーが受理するまでは、それ以前に送出済みの古い診断が届きうる。
+// LiveView のイベントは順序保証されるため、受理応答が届くまで非空の診断を破棄すればよい。
+function isAwaitingClearAck() {
+  if (pendingClearAcks <= 0) return false
+  if (Date.now() - clearRequestedAt >= CLEAR_ACK_TIMEOUT_MS) {
+    pendingClearAcks = 0
+    return false
+  }
+  return true
+}
+
+function isPendingFresh(receivedAt) {
+  return Date.now() - receivedAt < PENDING_DIAGNOSTICS_TTL_MS
+}
+
 /**
  * 指定された行・列へエディタを中央スクロール・カーソル移動・フォーカスする。
  */
@@ -940,6 +967,7 @@ export function initPrologDiagnosticsListener() {
     const markers = Array.isArray(event?.detail?.markers)
       ? event.detail.markers
       : []
+    if (markers.length > 0 && isAwaitingClearAck()) return
     let handled = false
     for (const state of activeStates) {
       if (state.monaco && isLiveEditor(state.editor)) {
@@ -948,6 +976,7 @@ export function initPrologDiagnosticsListener() {
       }
     }
     pendingRawMarkers = handled ? null : markers
+    pendingRawMarkersAt = Date.now()
   }
   globalRevealListener = (event) => {
     const detail = event?.detail
@@ -961,7 +990,16 @@ export function initPrologDiagnosticsListener() {
     }
     if (!handled) {
       pendingRevealPayload = detail
+      pendingRevealAt = Date.now()
     }
+  }
+  globalClearRequestedListener = () => {
+    pendingClearAcks += 1
+    clearRequestedAt = Date.now()
+    pendingRawMarkers = null
+  }
+  globalClearedListener = () => {
+    pendingClearAcks = Math.max(0, pendingClearAcks - 1)
   }
 
   registeredWindow.addEventListener(
@@ -971,6 +1009,14 @@ export function initPrologDiagnosticsListener() {
   registeredWindow.addEventListener(
     "phx:prolog:reveal_line",
     globalRevealListener
+  )
+  registeredWindow.addEventListener(
+    DIAGNOSTICS_CLEAR_REQUESTED_EVENT,
+    globalClearRequestedListener
+  )
+  registeredWindow.addEventListener(
+    DIAGNOSTICS_CLEARED_EVENT,
+    globalClearedListener
   )
   return true
 }
@@ -989,10 +1035,25 @@ function teardownGlobalDiagnosticsListeners() {
         globalRevealListener
       )
     }
+    if (globalClearRequestedListener) {
+      registeredWindow.removeEventListener(
+        DIAGNOSTICS_CLEAR_REQUESTED_EVENT,
+        globalClearRequestedListener
+      )
+    }
+    if (globalClearedListener) {
+      registeredWindow.removeEventListener(
+        DIAGNOSTICS_CLEARED_EVENT,
+        globalClearedListener
+      )
+    }
   }
   registeredWindow = null
   globalDiagnosticsListener = null
   globalRevealListener = null
+  globalClearRequestedListener = null
+  globalClearedListener = null
+  pendingClearAcks = 0
 }
 
 function flushPendingDiagnosticsToEditor(monaco, editor) {
@@ -1000,14 +1061,18 @@ function flushPendingDiagnosticsToEditor(monaco, editor) {
   if (Array.isArray(pendingRawMarkers)) {
     const markers = pendingRawMarkers
     pendingRawMarkers = null
-    if (markers.length > 0) {
+    // 長時間保留した診断は現在のコードと食い違う可能性が高いため破棄する
+    if (markers.length > 0 && isPendingFresh(pendingRawMarkersAt)) {
       applyPrologDiagnostics(monaco, editor, markers)
     }
   }
   if (pendingRevealPayload) {
     const payload = pendingRevealPayload
     pendingRevealPayload = null
-    revealDiagnosticPosition(editor, payload)
+    // 古い行ジャンプで突然スクロール・フォーカスを奪わない
+    if (isPendingFresh(pendingRevealAt)) {
+      revealDiagnosticPosition(editor, payload)
+    }
   }
 }
 

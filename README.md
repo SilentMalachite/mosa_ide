@@ -24,6 +24,7 @@ A **local-only Web IDE** built with Phoenix and LiveView for [Mosa Prolog](https
 
 - **Elixir**: 1.18 or later (Erlang/OTP 27 or later)
 - **Phoenix**: 1.8 or later
+- **Node.js**: 22 or later (optional; required to run client-side JavaScript unit tests via `node --test test/js/*.mjs`)
 - **Mosa Prolog**: `0.5.x` (local `mosa`, `mosatest`, and `mosac` executables)
 - **C++20 Compiler (Required) & CMake (Optional)**: Native builds via `mosac` require a local C++20 compiler (such as `clang++` or `g++`). CMake is optional — `mosac` uses it automatically when available and falls back to invoking the compiler directly when absent (or when `MOSA_NO_CMAKE=1` is set); CMake is only required with `--runtime-source`
 
@@ -143,12 +144,13 @@ node --test test/js/*.mjs
 
 ### Continuous Integration (GitHub Actions)
 
-Every push and pull request to `main` automatically runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) with read-only repository permissions (`contents: read`) to verify:
+Every push and pull request to `main` automatically runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) with read-only repository permissions (`contents: read`) and commit-SHA-pinned actions to verify:
 
+- `mix deps.get --check-locked` & `mix deps.unlock --check-unused`
 - `mix compile --force --warnings-as-errors`
 - `mix format --check-formatted`
 - `mix assets.build`
-- `mix test` (automatically skipping `:requires_mosa`, `:requires_mosatest`, and `:requires_mosac` integration tests when local `mosa` binaries are not present)
+- `mix test` (automatically skipping `:requires_mosa`, `:requires_mosatest`, and `:requires_mosac` integration tests when local `mosa` binaries are not present, and reporting excluded tags and test counts in the GitHub Actions job summary)
 - `node --test test/js/*.mjs`
 
 ## Architecture

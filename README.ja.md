@@ -24,6 +24,7 @@
 
 - **Elixir**: 1.18 以降（Erlang/OTP 27 以降）
 - **Phoenix**: 1.8 以降
+- **Node.js**: 22 以降（任意。`node --test test/js/*.mjs` によるクライアント側 JavaScript 単体テスト実行時に必要）
 - **Mosa Prolog**: `0.5.x`（ローカルに展開済みの `mosa`・`mosatest`・`mosac` 実行ファイル）
 - **C++20 コンパイラ（必須）および CMake（任意）**: `mosac` によるネイティブビルド機能を利用する場合に、C++20 対応コンパイラ（`clang++` / `g++` 等）が必要です。CMake は任意で、インストールされていれば自動利用され、未導入時（または `MOSA_NO_CMAKE=1` 設定時）はコンパイラを直接呼び出してビルドします（`--runtime-source` 指定時のみ CMake 必須）
 
@@ -143,12 +144,13 @@ node --test test/js/*.mjs
 
 ### 継続的インテグレーション（GitHub Actions）
 
-`main` ブランチへの push および pull request ごとに、[`.github/workflows/ci.yml`](.github/workflows/ci.yml) が最小権限（`permissions: contents: read`）で自動実行され、以下の品質ゲートを検証します。
+`main` ブランチへの push および pull request ごとに、[`.github/workflows/ci.yml`](.github/workflows/ci.yml) が最小権限（`permissions: contents: read`）かつアクションのコミット SHA ピン留め構成で自動実行され、以下の品質ゲートを検証します。
 
+- `mix deps.get --check-locked` および `mix deps.unlock --check-unused`
 - `mix compile --force --warnings-as-errors`
 - `mix format --check-formatted`
 - `mix assets.build`
-- `mix test`（`mosa` / `mosatest` / `mosac` バイナリ不在の CI 環境では `:requires_mosa`・`:requires_mosatest`・`:requires_mosac` タグ付き結合テストを自動スキップし、単体テストおよび外部バイナリ非依存の LiveView テストを実行）
+- `mix test`（`mosa` / `mosatest` / `mosac` バイナリ不在の CI 環境では `:requires_mosa`・`:requires_mosatest`・`:requires_mosac` タグ付き結合テストを自動スキップし、除外タグと実行・スキップ件数を GitHub Actions のジョブサマリーへ出力）
 - `node --test test/js/*.mjs`
 
 ## システム構成
