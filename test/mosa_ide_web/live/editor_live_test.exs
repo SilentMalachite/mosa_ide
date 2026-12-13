@@ -575,7 +575,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
       assert has_element?(view, "#output-empty-state")
     end
 
-    test "無限ループ実行中にステータスが実行中となり、二重実行拒否と「停止 / リセット」による即座の中断・復旧ができること", %{
+    test "無限ループ実行中の二重実行拒否と「停止 / リセット」による中断・復旧ができること", %{
       conn: conn
     } do
       {:ok, view, _html} = live(conn, ~p"/editor")
@@ -636,7 +636,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
       refute rendered_after_run =~ "実行を中断し、Mosa セッションをリセットしました。"
     end
 
-    test "Session プロセスが予期せず強制終了しても原因を保持し、実行中クラッシュも含め「停止 / リセット」で復旧できること", %{
+    test "Session の予期せぬ終了でも原因を保持し「停止 / リセット」で復旧できること", %{
       conn: conn
     } do
       {:ok, view, initial_html} = live(conn, ~p"/editor")

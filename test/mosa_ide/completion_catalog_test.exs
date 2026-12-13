@@ -84,7 +84,7 @@ defmodule MosaIde.CompletionCatalogTest do
       end
     end
 
-    test "各カテゴリ（制御・ディレクティブ・型判定・項操作・算術・全解・動的DB・文字変換・I/O・デバッグ・標準ライブラリ）の代表述語を含む" do
+    test "全カテゴリの代表述語（制御・ディレクティブ・組み込み・算術・標準ライブラリ）を含む" do
       entries = CompletionCatalog.static_entries()
       index = MapSet.new(entries, &CompletionCatalog.entry_key/1)
 
