@@ -11,10 +11,13 @@ export const MAX_BUFFER_SCAN_CHARS = 200_000
 export const FETCH_FAILURE_COOLDOWN_MS = 5_000
 
 // 日本語識別子（かな・漢字等）を含み、全角空白・句読点・全角記号を除外した単語・変数パターン
-export const PROLOG_WORD_PATTERN =
-  /[A-Za-z0-9_\u0080-\u009f\u00a1-\u1fff\u200c-\u2027\u202a-\u2fff\u3040-\ufefe\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\uff66-\uffff]+/
-export const PROLOG_VARIABLE_PATTERN =
-  /[A-Z_][A-Za-z0-9_\u0080-\u009f\u00a1-\u1fff\u200c-\u2027\u202a-\u2fff\u3040-\ufefe\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\uff66-\uffff]*/
+const IDENT_CHAR =
+  /[A-Za-z0-9_\u0080-\u009f\u00a1-\u1fff\u200c-\u2027\u202a-\u2fff\u3040-\ud7ff\ue000-\ufefe\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\uff66-\u{10ffff}]/u
+const VARIABLE_START = /[\p{Lu}\p{Lt}_]/u
+export const PROLOG_WORD_PATTERN = new RegExp(IDENT_CHAR.source + "+", "gu")
+export const PROLOG_VARIABLE_PATTERN = new RegExp(
+  VARIABLE_START.source + IDENT_CHAR.source + "*", "u"
+)
 // ISO Prolog 基数付き整数リテラル（<2..36>'<digits>）を基数ごとの有効桁集合で厳密に一致させるパターン
 export const PROLOG_RADIX_INTEGER_PATTERN = new RegExp(
   `0*(?:${Array.from({ length: 35 }, (_, offset) => {
@@ -30,6 +33,12 @@ export const PROLOG_RADIX_INTEGER_PATTERN = new RegExp(
     return `${base}'[0-9${letterRange}]+`
   }).join("|")})`
 )
+
+// 数値エスケープの末尾の \ を、次の引用符をエスケープする \ として再解釈させない。
+function quotedTokenPattern(quote) {
+  const escape = /\\(?:x[0-9a-fA-F]+\\|[0-7]+\\|(?!(?:x[0-9a-fA-F]+|[0-7]+)\\).)/
+  return new RegExp(String.raw`${quote}(?:${escape.source}|${quote}${quote}|[^${quote}\\\r\n])*${quote}`, "u")
+}
 
 const GRAPHIC_CHARS = new Set("#$&*+-./:<=>?@^~\\".split(""))
 const EMPTY_IMPORTED_SET = new Set()
@@ -88,7 +97,8 @@ export function isGraphicChar(ch) {
 }
 
 export function isVariableStartCodePoint(cp) {
-  return (cp >= 0x41 && cp <= 0x5a) || cp === 0x5f
+  return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff &&
+    VARIABLE_START.test(String.fromCodePoint(cp))
 }
 
 function isVariablePrefix(prefix) {
@@ -396,18 +406,25 @@ function isLayoutChar(ch) {
 // 空白・コメントは読み飛ばすが、文字コード記法や引用中のコロンは区切りにしない。
 export function scanPrologPrefix(textBeforeCursor, prefixLength = 0) {
   if (typeof textBeforeCursor !== "string" || textBeforeCursor.length === 0) {
-    return { inside: false, moduleName: null }
+    return { inside: false, moduleName: null, directive: false }
   }
 
   let state = "normal"
   let prevIdent = false
   const predicateStart = textBeforeCursor.length - prefixLength
+  let sentenceStart = 0
+  let prevGraphic = false
   let tokenEnd = 0
   let colonIndex = -1
   let nameEnd = 0
 
   for (let i = 0; i < textBeforeCursor.length; ) {
     const step = stepPrologScan(textBeforeCursor, i, state, prevIdent)
+    // 引用内のピリオドや =.. の末尾は文の区切りに含めない。
+    if (i < predicateStart && state === "normal" && !prevGraphic && isEndPeriodAt(textBeforeCursor, i)) {
+      sentenceStart = step.nextIndex
+    }
+    prevGraphic = step.kind === "normal" && isGraphicChar(step.ch)
     if (
       i < predicateStart &&
       state === "normal" &&
@@ -424,8 +441,11 @@ export function scanPrologPrefix(textBeforeCursor, prefixLength = 0) {
     prevIdent = step.nextPrevIdent
   }
 
+  const first = skipWsAndComments(textBeforeCursor, sentenceStart)
   return {
     inside: state !== "normal",
+    directive: textBeforeCursor.startsWith(":-", first) &&
+      skipWsAndComments(textBeforeCursor, first + 2) === predicateStart,
     moduleName: colonIndex < 0
       ? null
       : extractModuleNameBeforeColon(textBeforeCursor, colonIndex, nameEnd),
@@ -515,13 +535,13 @@ export function extractPrefixBeforeCursor(lineBeforeCursor) {
  * - `"suppressed"`: コメント／クォート内・変数入力中
  * - `"library"`: `use_module(library(...))` 内
  * - `"module_qualified"`: `module:predicate` 修飾入力中
- * - `"directive"`: 行頭の `:- ...` ディレクティブ入力中
+ * - `"directive"`: 文頭の `:- ...` ディレクティブ入力中
  * - `"general"`: 一般ゴール・節本体
  */
 export function detectCompletionContext(textBeforeCursor, lineBeforeCursor) {
   const line = typeof lineBeforeCursor === "string" ? lineBeforeCursor : ""
   const prefix = extractPrefixBeforeCursor(textBeforeCursor || line)
-  const { inside, moduleName } = scanPrologPrefix(textBeforeCursor, prefix.length)
+  const { inside, moduleName, directive } = scanPrologPrefix(textBeforeCursor || line, prefix.length)
   if (inside) {
     return { type: "suppressed", prefix: "" }
   }
@@ -546,15 +566,8 @@ export function detectCompletionContext(textBeforeCursor, lineBeforeCursor) {
     return { type: "module_qualified", moduleName, prefix }
   }
 
-  const directiveMatch = /^\s*:-\s*([^\s(),.:]*)$/.exec(line)
-  if (
-    directiveMatch &&
-    (directiveMatch[1] === "" || isIdentString(directiveMatch[1]))
-  ) {
-    if (isVariablePrefix(directiveMatch[1])) {
-      return { type: "suppressed", prefix: directiveMatch[1] }
-    }
-    return { type: "directive", prefix: directiveMatch[1] }
+  if (directive && (prefix === "" || isIdentString(prefix))) {
+    return { type: "directive", prefix }
   }
 
   return { type: "general", prefix }
@@ -1074,18 +1087,19 @@ export function registerPrologLanguage(
 
   if (typeof monaco.languages.setMonarchTokensProvider === "function") {
     monaco.languages.setMonarchTokensProvider(languageId, {
+      unicode: true,
       defaultToken: "",
       tokenizer: {
         root: [
           [/[ \t\r\n\u3000]+/, "white"],
           [/%.*/, "comment"],
           [/\/\*/, "comment", "@blockComment"],
-          [/'(?:''|\\.|[^'\\\r\n])*'/, "string"],
-          [/"(?:\\.|[^"\\\r\n])*"/, "string"],
-          [/`(?:\\.|[^`\\\r\n])*`/, "string"],
+          [quotedTokenPattern("'"), "string"],
+          [quotedTokenPattern('"'), "string"],
+          [quotedTokenPattern("`"), "string"],
           [/0'(?:''|\\x[0-9a-fA-F]+\\|\\[0-7]+\\|\\.|[^\r\n])/, "number"],
           [PROLOG_RADIX_INTEGER_PATTERN, "number"],
-          [/\b\d+(?:\.\d+)?\b/, "number"],
+          [/\b(?:0x[\da-fA-F]+|0o[0-7]+|0b[01]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b/, "number"],
           [/:-|-->|\?-/, "keyword"],
           [/[()[\]{},|;.!]/, "delimiter"],
           [PROLOG_VARIABLE_PATTERN, "variable"],

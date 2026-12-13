@@ -10,10 +10,6 @@ defmodule MosaIdeWeb.Router do
     plug :put_secure_browser_headers
   end
 
-  pipeline :api do
-    plug :accepts, ["json"]
-  end
-
   pipeline :download do
     plug :put_secure_browser_headers
   end
@@ -40,11 +36,6 @@ defmodule MosaIdeWeb.Router do
 
     get "/editor/completions", CompletionController, :index
   end
-
-  # Other scopes may use custom stacks.
-  # scope "/api", MosaIdeWeb do
-  #   pipe_through :api
-  # end
 
   # Enable LiveDashboard in development
   if Application.compile_env(:mosa_ide, :dev_routes) do

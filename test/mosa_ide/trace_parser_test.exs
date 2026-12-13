@@ -390,6 +390,13 @@ defmodule MosaIde.TraceParserTest do
   end
 
   describe "extract_query_variables/1" do
+    test "Unicode 大文字の変数をアトムの途中や引用内からは抽出しない" do
+      query = "p(Γ, Ａ, Ä, ǅ値, 𐐀, Γ, γ, 親子, aΓ, 'Ｂ', 0'Ｃ, _)."
+      assert TraceParser.extract_query_variables(query) == ["Γ", "Ａ", "Ä", "ǅ値", "𐐀"]
+      assert TraceParser.choice_prompt?("ǅ値 = ' Call: (1) foo'")
+      refute TraceParser.choice_prompt?("γ = 1")
+    end
+
     test "名前付き自由変数を出現順・重複なしで抽出し、無名変数・クォート・コメント・数値リテラルを除外する" do
       assert TraceParser.extract_query_variables("grandparent(alice, Who).") == ["Who"]
       assert TraceParser.extract_query_variables("q(B, _A, B).") == ["B", "_A"]

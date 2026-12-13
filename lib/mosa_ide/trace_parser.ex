@@ -72,7 +72,7 @@ defmodule MosaIde.TraceParser do
   @port_line_regex ~r/^ (呼出|成功|再試行|失敗|例外|Call|Exit|Redo|Fail|Exception): \(([1-9]\d*)\) (.+)$/
   @port_prefix_regex ~r/ (?:呼出|成功|再試行|失敗|例外|Call|Exit|Redo|Fail|Exception): \([1-9]\d*\) /
   @goal_stack_regex ~r/^ \(([1-9]\d*)\) (.+)$/
-  @choice_binding_regex ~r/[A-Z_][\p{L}\p{N}_]* = .+$/u
+  @choice_binding_regex ~r/[\p{Lu}\p{Lt}_][\p{L}\p{N}\p{Mn}\p{Mc}_]* = .+$/u
 
   @doc """
   デバッガのポート行 1 行を解析し、構造化されたトレースエントリを返します。
@@ -499,22 +499,18 @@ defmodule MosaIde.TraceParser do
     scan_vars(rest, :back_quote, false, vars_rev, seen)
   end
 
-  defp scan_vars(<<c::utf8, rest::binary>>, :normal, false, vars_rev, seen)
-       when c in ?A..?Z or c == ?_ do
-    {var_name, after_var} = take_ident_chars(rest, [<<c::utf8>>])
+  defp scan_vars(<<c::utf8, rest::binary>>, :normal, prev_ident?, vars_rev, seen) do
+    if not prev_ident? and PrologLexer.var_start_char?(c) do
+      {var_name, after_var} = take_ident_chars(rest, [<<c::utf8>>])
 
-    {next_vars_rev, next_seen} =
       if var_name == "_" or MapSet.member?(seen, var_name) do
-        {vars_rev, seen}
+        scan_vars(after_var, :normal, true, vars_rev, seen)
       else
-        {[var_name | vars_rev], MapSet.put(seen, var_name)}
+        scan_vars(after_var, :normal, true, [var_name | vars_rev], MapSet.put(seen, var_name))
       end
-
-    scan_vars(after_var, :normal, true, next_vars_rev, next_seen)
-  end
-
-  defp scan_vars(<<c::utf8, rest::binary>>, :normal, _prev_ident?, vars_rev, seen) do
-    scan_vars(rest, :normal, PrologLexer.ident_char?(c), vars_rev, seen)
+    else
+      scan_vars(rest, :normal, PrologLexer.ident_char?(c), vars_rev, seen)
+    end
   end
 
   defp scan_vars(<<_byte, rest::binary>>, :normal, _prev_ident?, vars_rev, seen) do

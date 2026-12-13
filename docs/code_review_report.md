@@ -1,21 +1,37 @@
 # Mosa-Prolog Web IDE (`mosa_ide`) 全体コードレビュー報告書
 
-## 結論
+## 対応状況（2026年12月13日）
 
-コードベース全体として、ローカル環境専用の Web IDE に求められる安全性・応答性・テスト網羅性を高い水準で満たしています。現行の品質ゲート（`mix format --check-formatted`・`mix compile --warnings-as-errors`・ExUnit 352 件・Node.js 単体テスト 35 件）はすべてパスしています。
+初回レビューの R-1〜R-6 の対応状況を更新しました。[再レビュー報告書](./re_review_report.md) の対象コミット `195dde5` では ExUnit 392 件、JavaScript 51 件が通過していました。再レビューの F-1〜F-8 への対応後は、以下の結果を確認しています。
 
-一方で、リポジトリ全体を横断して精査した結果、以下の 6 領域（計 9 項目）の改善点を確認しました。緊急のセキュリティ脆弱性はありませんが、優先度順に対応することで ISO Prolog 仕様との整合性、初期導線の UX、OTP シャットダウン時の安全性、および保守性をさらに高められます。
+## 1. 今回の検証結果
 
----
+| コマンド | 結果 |
+| --- | --- |
+| `mix format --check-formatted` | 成功 |
+| `mix compile --warnings-as-errors` | 成功 |
+| `mix test` | 401 件成功（実機の結合テストを含む） |
+| `MOSA_BIN_PATH=/nonexistent mix test` | 284 件成功、117 件除外 |
+| `node --test test/js/*.mjs` | 55 件成功 |
+| `mix assets.build` | 成功 |
 
-## 1. 品質ゲート実行結果
+| 初回の指摘 | 対応内容 |
+| --- | --- |
+| R-1 字句解析 | [PrologLexer](../lib/mosa_ide/prolog_lexer.ex) と [Monaco の言語設定](../assets/js/prolog_completion.js) で基数付き整数、全角空白、Unicode 変数に対応。 |
+| R-2 初期画面 | [トップページ](../lib/mosa_ide_web/controllers/page_controller.ex) から `/editor` へ転送し、初期ページと不要な依存関係を削除。 |
+| R-3 監視ツリー | [監視ツリー](../lib/mosa_ide/application.ex) にセッションと隔離ワーカーの監視を追加。停止中のワーカー起動失敗をエラーとして返す。 |
+| R-4 ビルド | [生成物の除外](../.gitignore)と [ES モジュールの宣言](../assets/js/package.json)を追加。 |
+| R-5 性能 | [補完辞書](../lib/mosa_ide/completion_loader.ex) で走査結果を再利用し、Unix では安定したファイルの再読込を省略。[デバッガ](../lib/mosa_ide/debug_session.ex) は末尾行を使って停止と完了を判定。 |
+| R-6 保守性 | [フック](../assets/js/editor_hooks.js) と [エラー整形](../lib/mosa_ide_web/live/editor_errors.ex) を分離。Elixir の要件を 1.18 以上に統一し、起動時のリンク上限を検証。 |
 
-- `mix format --check-formatted`: パス
-- `mix compile --warnings-as-errors`: パス（警告ゼロ）
-- `mix test`: **352 passed, 0 failures**（実バイナリ結合テスト含む）
-- `node --test test/js/*.mjs`: **35 passed, 0 failures**（Node.js v22 による `MODULE_TYPELESS_PACKAGE_JSON` 警告 3 件あり）
+R-6 のうちリロード時に未送信のクエリを復元する案は、初回レビューの提案として残しています。通常実行とデバッグ開始で送信したクエリは共通の履歴から呼び出せます。
 
----
+## 初回レビューの記録
+
+<details>
+<summary>修正前の調査結果と当初の提案を表示する</summary>
+
+以下は `aaef905` での修正前に調査した内容です。行番号、ファイル構成、未対応の記述は当時の状態を示します。
 
 ## 2. 優れている点（Strengths）
 
@@ -34,7 +50,7 @@
 | ID | 優先度 | 分類 | 対象箇所 | 問題の概要 |
 | :--- | :--- | :--- | :--- | :--- |
 | **R-1** | 高 | 機能バグ | [query_normalizer.ex](../lib/mosa_ide/query_normalizer.ex), [trace_parser.ex](../lib/mosa_ide/trace_parser.ex), [prolog_completion.js](../assets/js/prolog_completion.js), [completion_loader.ex](../lib/mosa_ide/completion_loader.ex) | ISO Prolog 基数リテラル（`16'ff` 等）が未閉じシングルクォートと誤認される。また字句解析器間で全角空白（`\u3000`）の扱いに差異がある。 |
-| **R-2** | 高 | UX / 導線 | [router.ex](../lib/mosa_ide_web/router.ex), [home.html.heex](../lib/mosa_ide_web/controllers/page_html/home.html.heex), [editor_components.ex](../lib/mosa_ide_web/live/editor_components.ex), [mix.exs](../mix.exs) | トップページ（`GET /`）と IDE ヘッダ「ホーム」の遷移先が Phoenix 初期英語ページのままで `/editor` への導線がない。未使用の `swoosh` 等も残存。 |
+| **R-2** | 高 | UX / 導線 | [router.ex](../lib/mosa_ide_web/router.ex), `home.html.heex`（削除済み）, [editor_components.ex](../lib/mosa_ide_web/live/editor_components.ex), [mix.exs](../mix.exs) | トップページ（`GET /`）と IDE ヘッダ「ホーム」の遷移先が Phoenix 初期英語ページのままで `/editor` への導線がない。未使用の `swoosh` 等も残存。 |
 | **R-3** | 中 | OTP 設計 | [application.ex](../lib/mosa_ide/application.ex), [editor_live.ex](../lib/mosa_ide_web/live/editor_live.ex), [process_helper.ex](../lib/mosa_ide/process_helper.ex) | `Session` / `DebugSession` が Supervision Tree 外で起動されており、リリース停止時に `terminate/2` の完了待機が保証されない。 |
 | **R-4** | 中 | ビルド衛生 | [.gitignore](../.gitignore), `assets/` | `phx.digest` 生成物（`favicon-*.ico`, `*.gz` 等）が `.gitignore` から漏れている。また `package.json` 不在により Node.js 単体テストで ESM 再パース警告が出る。 |
 | **R-5** | 低〜中 | 性能 | [completion_loader.ex](../lib/mosa_ide/completion_loader.ex), [debug_session.ex](../lib/mosa_ide/debug_session.ex) | `CompletionLoader` のキャッシュ検証時に通常ファイルにも毎回 `resolve_real_path/1` を実行している。`DebugSession` がチャンク到着ごとに累積バッファ全体を再パースしている。 |
@@ -66,7 +82,7 @@
 
 - **対象箇所**
   - [router.ex](../lib/mosa_ide_web/router.ex)（`L25-L30`, `L62`）
-  - [home.html.heex](../lib/mosa_ide_web/controllers/page_html/home.html.heex)（`L1-L199`）
+  - `home.html.heex`（削除済み）（`L1-L199`）
   - [editor_components.ex](../lib/mosa_ide_web/live/editor_components.ex)（`L29-L34`）
   - [README.ja.md](../README.ja.md)（`L73`） / [README.md](../README.md)
   - [mix.exs](../mix.exs)（`L69-L70`, `L75`）、[mailer.ex](../lib/mosa_ide/mailer.ex)
@@ -160,3 +176,5 @@ MosaIde.Supervisor
 4. **トップページ導線の改善（R-2）**: `router.ex`、`editor_components.ex`、`page_controller_test.exs`（または `editor_live_test.exs`）（3 ファイル）
 5. **Supervision Tree 統合（R-3）**: `application.ex`、`editor_live.ex`、対応テスト（3 ファイル）
 6. **パフォーマンス・保守性改善（R-5, R-6）**: 優先度に応じて個別ステップで実施
+
+</details>

@@ -76,6 +76,22 @@ defmodule MosaIde.DebugSessionTest do
       assert DebugSession.phase(session) == :completed
     end
 
+    test "Unicode 大文字・タイトルケースで始まる変数の確定解と選択点を認識する" do
+      session = start_supervised!(DebugSession)
+
+      assert {:ok, %{status: :paused}} = DebugSession.start_trace(session, "p(1).", "p(Γ).")
+      assert {:ok, %{status: :completed, output: "Γ = 1."}} = DebugSession.step(session, :nodebug)
+
+      assert {:ok, %{status: :paused}} =
+               DebugSession.start_trace(session, "p(1). p(2).", "p(ǅ値).")
+
+      assert {:ok, %{status: :awaiting_choice, output: "ǅ値 = 1"}} =
+               DebugSession.step(session, :nodebug)
+
+      assert {:ok, %{status: :completed, output: "ǅ値 = 2."}} =
+               DebugSession.step(session, :next_solution)
+    end
+
     test "バックトラックで Fail と Redo のポートを順に観測できる" do
       code = """
       c(1).

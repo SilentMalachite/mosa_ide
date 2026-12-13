@@ -19,8 +19,23 @@ defmodule MosaIdeWeb.EditorLiveTest do
 
       doc = LazyHTML.from_document(html)
       assert doc |> LazyHTML.query("html") |> LazyHTML.attribute("lang") == ["ja"]
+      assert doc |> LazyHTML.query("title") |> LazyHTML.text() == "エディタ · Mosa-Prolog IDE"
 
       {:ok, view, rendered_html} = live(conn, ~p"/editor")
+      assert has_element?(view, "#client-error", "サーバーとの接続が切れました")
+      assert has_element?(view, "#server-error", "サーバーでエラーが発生しました")
+
+      for {theme, label} <- [
+            {"system", "システム設定に合わせる"},
+            {"light", "ライトテーマに切り替える"},
+            {"dark", "ダークテーマに切り替える"}
+          ] do
+        assert has_element?(
+                 view,
+                 "button[type='button'][data-phx-theme='#{theme}'][aria-label='#{label}']"
+               )
+      end
+
       assert has_element?(view, "header")
       assert has_element?(view, "main")
       assert has_element?(view, "h1", "Mosa-Prolog ワークスペース")
@@ -1363,6 +1378,31 @@ defmodule MosaIdeWeb.EditorLiveTest do
 
   describe "デバッガ連携（MosaIde.DebugSession）" do
     @describetag :requires_mosa
+
+    test "デバッグ開始時の読み込み警告をステップ後も保持し、次の正常な読み込みで消す", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+
+      code = """
+      :- write('Warning: main.pl:2:3: load warning'), nl.
+      p :- write('Warning: main.pl:1:1: query output'), nl.
+      """
+
+      render_hook(view, "start_debug", %{"debug" => %{"expression" => "p.", "code" => code}})
+      render_async(view, 5_000)
+
+      assert_push_event(view, "prolog:diagnostics", %{
+        markers: [%{source: "debug", severity: "warning", line: 2, column: 3}]
+      })
+
+      render_hook(view, "debug_step", %{"command" => "nodebug"})
+      render_async(view, 5_000)
+      assert has_element?(view, "#debug-output-body", "query output")
+      assert [%{source: :debug, line: 2}] = :sys.get_state(view.pid).socket.assigns.diagnostics
+
+      render_hook(view, "start_debug", %{"debug" => %{"expression" => "p.", "code" => "p."}})
+      render_async(view, 5_000)
+      assert_push_event(view, "prolog:diagnostics", %{markers: []})
+    end
 
     test "初期サンプルでステップ実行（Call / Exit・深さ遷移・完了まで）が UI に可視化されること", %{
       conn: conn

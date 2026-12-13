@@ -23,6 +23,36 @@ defmodule MosaIde.ReleaseConfigTest do
   end
 
   describe "mix.exs のリリース定義とエイリアス" do
+    @tag :tmp_dir
+    test "bin/server はリンクを32段まで解決し、上限超過や循環では起動しない", %{tmp_dir: dir} do
+      wrapper = Path.expand("../../rel/overlays/bin/server", __DIR__)
+      File.write!(Path.join(dir, "mosa_ide"), "#!/bin/sh\necho \"$PHX_SERVER $1\"\n")
+      File.chmod!(Path.join(dir, "mosa_ide"), 0o755)
+      File.cp!(wrapper, Path.join(dir, "server"))
+
+      for n <- 1..33 do
+        target = if n == 1, do: "server", else: "link#{n - 1}"
+        File.ln_s!(target, Path.join(dir, "link#{n}"))
+      end
+
+      File.ln_s!("loop", Path.join(dir, "loop"))
+
+      # OS のリンク追跡上限に先に遮られないよう、$0 にリンクを渡して本体を読み込む。
+      run = fn name ->
+        System.cmd("sh", ["-c", ". \"$1\"", Path.join(dir, name), wrapper],
+          stderr_to_stdout: true
+        )
+      end
+
+      assert {"true start\n", 0} = run.("link32")
+
+      for name <- ["link33", "loop"] do
+        assert {message, 1} = run.(name)
+        assert message =~ "32"
+        refute message =~ "true start"
+      end
+    end
+
     test "Unix 向け mosa_ide リリース定義と runtime_tools 常駐設定が含まれる" do
       project = MosaIde.MixProject.project()
       releases = Keyword.fetch!(project, :releases)

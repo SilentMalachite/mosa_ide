@@ -154,6 +154,7 @@ function createFakeDom({
 
   const elements = new Map([
     ["query-form", form],
+    ["start-debug-button", { disabled: false }],
     ["prolog-query", queryInput],
     ["run-query-button", runButton],
     ["prolog-code", codeInput],
@@ -762,6 +763,35 @@ test("initEditorShortcuts はクエリ入力欄での Cmd/Ctrl+Enter・IME 抑�
   assert.equal(dom.doc.listenerCount("keydown"), 0)
   assert.equal(dom.doc.listenerCount("submit"), 0)
   assert.equal(editor.listenerCount(), 0)
+})
+
+test("デバッグ開始も IME 変換中やデバッグ処理中は抑止し、送信したクエリだけを履歴に残す", (t) => {
+  const { doc, queryInput } = createFakeDom({ buttonDisabled: true })
+  const controller = initEditorShortcuts({
+    win: createFakeEventTarget(), doc, storage: createMemoryStorage(),
+  })
+  t.after(resetEditorShortcutsState)
+
+  const submitDebug = () => {
+    const event = createFakeEvent("submit", { target: { id: "debug-start-form" } })
+    doc.dispatchEvent(event)
+    return event
+  }
+  doc.dispatchEvent(createFakeEvent("compositionstart", { target: queryInput }))
+  const composing = submitDebug()
+  assert.equal(composing.defaultPrevented, true)
+  assert.equal(composing.immediatePropagationStopped, true)
+  doc.dispatchEvent(createFakeEvent("compositionend", { target: queryInput }))
+  const button = doc.getElementById("start-debug-button")
+  button.disabled = true
+  assert.equal(submitDebug().defaultPrevented, true)
+  assert.deepEqual(controller.history.getEntries(), [])
+
+  // 通常実行のボタンが無効でも、デバッグは独立して開始できる。
+  button.disabled = false
+  queryInput.value = "親(花子, Γ)."
+  assert.equal(submitDebug().defaultPrevented, false)
+  assert.deepEqual(controller.history.getEntries(), [queryInput.value])
 })
 
 test("IME 変換中の submit は抑止し、compositionend 直後のクリック等による submit は許可する", (t) => {

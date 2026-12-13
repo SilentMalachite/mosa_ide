@@ -34,6 +34,15 @@ defmodule MosaIde.PrologLexer do
 
   def ident_char?(_c), do: false
 
+  @doc "変数の先頭に使えるアンダースコア、Unicode 大文字・タイトルケース文字を判定します。"
+  @spec var_start_char?(non_neg_integer()) :: boolean()
+  def var_start_char?(c) when c < 0x80, do: c in ?A..?Z or c == ?_
+
+  def var_start_char?(c) when c <= 0x10FFFF and c not in 0xD800..0xDFFF,
+    do: Regex.match?(~r/[\p{Lu}\p{Lt}]/u, <<c::utf8>>)
+
+  def var_start_char?(_c), do: false
+
   @doc """
   コードポイントが ISO Prolog の graphic 記号文字集合に含まれるかを判定します。
   """

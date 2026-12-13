@@ -370,7 +370,7 @@ defmodule MosaIde.ProcessHelper do
     caller_pid = self()
     run_ref = make_ref()
 
-    case Task.Supervisor.start_child(
+    case start_isolated_worker(
            supervisor,
            fn ->
              # Supervisor シャットダウン時も after の一時ディレクトリ削除やポート停止を完了させる
@@ -395,8 +395,7 @@ defmodule MosaIde.ProcessHelper do
                  Process.demonitor(caller_ref, [:flush])
                  :ok
              end
-           end,
-           restart: :temporary
+           end
          ) do
       {:ok, worker_pid} ->
         worker_ref = Process.monitor(worker_pid)
@@ -757,6 +756,12 @@ defmodule MosaIde.ProcessHelper do
     end
   end
 
+  defp start_isolated_worker(supervisor, fun) do
+    Task.Supervisor.start_child(supervisor, fun, restart: :temporary)
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
   defp execute_in_isolated_worker(caller_pid, caller_ref, run_ref, owner, temp_prefix, fun) do
     {owner_pid, owner_ref} =
       if is_pid(owner) and owner != caller_pid do
@@ -778,13 +783,25 @@ defmodule MosaIde.ProcessHelper do
         try do
           fun.(work_dir, watcher)
         after
-          File.rm_rf(work_dir)
+          remove_worker_dir(work_dir)
         end
       end
 
     Process.demonitor(caller_ref, [:flush])
     if is_reference(owner_ref), do: Process.demonitor(owner_ref, [:flush])
     send(caller_pid, {run_ref, reply})
+  end
+
+  # ビルド中断時、終了直前のコンパイラが削除中のディレクトリにファイルを残すことがある。
+  defp remove_worker_dir(work_dir) do
+    with {:error, _, _} <- File.rm_rf(work_dir) do
+      Process.sleep(50)
+
+      case File.rm_rf(work_dir) do
+        {:ok, _} -> :ok
+        {:error, reason, _} -> Logger.warning("隔離ワーカーの一時ディレクトリ削除に失敗しました: #{inspect(reason)}")
+      end
+    end
   end
 
   defp do_collect_port_output(

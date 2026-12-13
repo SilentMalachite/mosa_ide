@@ -84,6 +84,19 @@ defmodule MosaIde.DiagnosticParserTest do
              ]
     end
 
+    test "mosa の日本語構文エラーから「行 N 列 M」を抽出し、他ファイルや一般出力は除外する" do
+      message = "構文エラー: 行 1 列 13: 使えない文字 '`'"
+      input = message <> "\n構文エラー: helper.pl 行 2 列 1\n実行 5 列 2\n構文エラー: 行 7: EOF"
+
+      assert [
+               %{source: :consult, severity: :error, line: 1, column: 13, message: ^message},
+               %{line: 7, column: nil}
+             ] = DiagnosticParser.parse_consult(input)
+
+      result = Builder.parse_output(1, "", "main.pl: 行 3、列 8：不正な文字\nmain.pl: 実行 4 列 2")
+      assert [%{source: :build, line: 3, column: 8}] = DiagnosticParser.parse_build_result(result)
+    end
+
     test "ファイル名省略の日英構文エラー表記（line N / N行目）を抽出し、他ファイル言及時は除外する" do
       input = """
       syntax error at line 4, column 7: missing period

@@ -30,34 +30,18 @@ Phoenix LiveViewとElixirの`Port`だけで組んでいます。
 
 全体の構成は次のようになっています。
 
-```mermaid
-flowchart TB
-    subgraph Browser["1. ブラウザ層"]
-        UI["Monaco Editor (入力補完) + クエリ / デバッグ / テスト / ビルド UI"]
-    end
-
-    subgraph Web["2. Phoenix Web 層"]
-        direction TB
-        LV["EditorLive (LiveView / WebSocket)"]
-        CC["CompletionController (GET /editor/completions)"]
-        BC["BuildArtifactController (GET /builds/:token/download)"]
-        LV ~~~ CC ~~~ BC
-    end
-
-    subgraph Backend["3. Elixir 制御層とローカルバイナリ (mosa 0.5.x)"]
-        direction TB
-        COMP["入力補完: CompletionLoader (:persistent_term) + Catalog"]
-        REPL["常駐 REPL: Session (GenServer) ⇄ mosa (Elixir Port)"]
-        DBG["対話デバッガ: DebugSession + TraceParser ⇄ mosa (Elixir Port)"]
-        TEST["テスト実行: TestRunner (隔離・出力分離) ⇄ mosatest"]
-        BUILD["ビルド実行: Builder (ツリー一括 SIGKILL) ⇄ mosac + C++20"]
-        ART["成果物保管: BuildArtifactStore (256bit トークン / TTL)"]
-        COMP ~~~ REPL ~~~ DBG ~~~ TEST ~~~ BUILD
-        BUILD -.->|"成果物登録"| ART
-    end
-
-    Browser <-->|"WebSocket (実行・リセット) / HTTP (補完・DL)"| Web
-    Web <-->|"プロセス制御・キャッシュ参照"| Backend
+```text
+ブラウザ（Monaco Editor、クエリ入力、結果パネル）
+  |
+  +-- WebSocket -- EditorLive
+  |                  +-- Session      <--> mosa
+  |                  +-- DebugSession <--> mosa（デバッグ時）
+  |                  +-- TestRunner   <--> mosatest
+  |                  +-- Builder      <--> mosac
+  |                        +-- BuildArtifactStore に成果物を登録
+  |
+  +-- HTTP ------- CompletionController    --> CompletionLoader
+  +-- HTTP ------- BuildArtifactController --> BuildArtifactStore
 ```
 
 Phoenix LiveViewを選んだ最大の理由は、画面と外部OSプロセスの生存期間を1対1で結びつけやすい点です。
@@ -111,18 +95,22 @@ Mosaにはテスト用途の環境変数`MOSA_TRANSCRIPT=1`があります。
 ```elixir
 next_seq = state.seq + 1
 marker = "__MOSA_IDE_SENTINEL_#{next_seq}__"
-marker_cmd = "write(user_output, '#{marker}'), nl(user_output), flush_output(user_output)."
+marker_cmd =
+  "':'(system, (write(user_output, '#{marker}'), nl(user_output), flush_output(user_output)))."
 
 # 複数解で選択点待ちになっても `\n` で打ち切ってからセンチネルを実行させる
 payload = "#{command}\n\n#{marker_cmd}\n"
 ```
+
+センチネルは`system`モジュールで実行し、トレースの対象から外しています。
+`':'(system, ...)`と関数記法で書けば、ユーザーが`op/3`で`:`の演算子定義を変更してもコマンドを解釈できます。
 
 クエリ本体とセンチネルコマンドの間に空行（`\n\n`）を挟んでいるのが肝心です。
 
 クエリに複数解があって選択点待ちになっても、後続の改行で選択を確定できます。
 その直後のトップレベルでセンチネルが動く流れです。
 
-受信側では、センチネルのエコーから`marker`の出力、`true.\n?- `までの完全な末尾を照合します。
+受信側では、センチネルのエコー、`marker`の出力、`true.`、最後のプロンプトをまとめて照合します。通常の`?- `に加えて、`[trace] ?- `と`[debug] ?- `にも対応しています。
 通常終了と選択点経由の終了を区別した上で、結果本文を切り出す実装です。
 
 ### 3. 暴走時の`SIGKILL`強制停止と自動復旧
@@ -166,15 +154,15 @@ Mosa PrologはISO組み込み述語に加え、標準ライブラリや日本語
 
 ライブラリが見つからない環境でも、静的カタログへ自動でフォールバックする仕組みです。
 
-配信を担う`CompletionController`では、対象ディレクトリのSHA-256フィンガープリントとJSON、`ETag`を`:persistent_term`へキャッシュしました。
-`GET /editor/completions`では`ETag`と`304 Not Modified`で定数時間応答を実現しています。
-変更がない再読み込みでは`:persistent_term.put/2`を省き、BEAMの不要な全プロセスGCを避けました。
+状態が変わらないときに毎回辞書を組み直すのは無駄なので、`CompletionLoader`がファイル内容のフィンガープリント、JSON、`ETag`を`:persistent_term`に保存します。
+Unixでは各ファイルの変更時刻が十分に古く、前回とファイル情報が一致すれば本文の読み直しを省きます。変更直後は同じ秒の上書きも見分けられるよう、本文を照合します。
+`GET /editor/completions`では、ブラウザが送った`If-None-Match`が現在の`ETag`に一致すると、`CompletionController`が`304 Not Modified`を返します。
 
 ブラウザ側の`assets/js/prolog_completion.js`では、Monacoに独自言語`"mosa-prolog"`を登録しています。
 
 カーソル位置の文脈（ディレクティブ、`library(...)`、`module:predicate`、一般ゴール）を判定し、候補を絞り込みます。
-Prologでは大文字や`_`で始まる識別子が変数です。
-そのため`[A-Z_]`始まりでは補完を抑止し、`triggerCharacters`にも`_`を含めません。
+Mosa Prologでは`_`やUnicodeの大文字・タイトルケース文字で始まる識別子が変数です。`Γ`や`Ａ`を入力しているときも述語の補完を抑えます。
+また、行頭にある`:-`がディレクティブかどうかは、直前の文末までの文脈で判断します。節の頭部の後で改行した場合にも、続くゴールで補完や定義ジャンプが使えます。
 
 編集中のバッファからユーザー定義述語もリアルタイムに拾います。
 巨大なファイルを貼っても重くならないよう、`WeakMap`によるモデル版数キャッシュと200,000文字の走査上限も設けました。
@@ -263,14 +251,14 @@ MOSA_BIN_PATH="$HOME/mosa-0.5.2-macos-arm64/bin" mix phx.server
 テストスイートは、`mosa`がない環境（CIなど）でも動くように設計しました。
 `:requires_mosa`・`:requires_mosatest`・`:requires_mosac`タグ付きの結合テストだけを自動スキップします。
 
-外部バイナリなしの単体テストとLiveViewテストだけでも、ExUnitが314件、JSテストが11件あります。
+今回の検証では、外部バイナリを使わずにExUnitが284件、JavaScriptが55件通りました。実機の結合テスト117件を含めると、ExUnitは401件です。
 検証コマンドは次のとおりです。
 
 ```sh
 mix compile --warnings-as-errors
 mix format --check-formatted
 mix test
-node --test test/js/prolog_completion_test.mjs
+node --test test/js/*.mjs
 ```
 
 実バイナリまで含めて検証したい場合は、`MOSA_BIN_PATH`を渡して`mix test`を実行します。
@@ -289,10 +277,9 @@ Step 1のプロジェクト立ち上げから、Step 2の実行ブリッジ、St
 
 セキュリティ境界やマルチバイトUTF-8のエコー処理、選択点の再同期といった細かなバグも、ステップごとのレビューとテスト拡充で潰せました。
 
-現時点でStep 5まで完了しており、今後は2つのフェーズを予定しています。
+Step 6では、GitHub Actionsでテストを自動化し、画面をコンポーネントに分割しました。ホバー表示、定義ジャンプ、診断マーカー、`Cmd/Ctrl+Enter`での実行、クエリ履歴、`.pl`ファイルの読み書きも使えます。
 
-- **Step 6**（IDE体験の深化と保守基盤の強化）では、GitHub ActionsのCI導入と`EditorLive`のFunction Component分割を進めます。あわせてMonacoのホバー表示・定義ジャンプ・診断マーカー、`Cmd/Ctrl+Enter`即時実行、クエリ履歴、`.pl`ファイルの読み書きを追加する予定です。
-- **Step 7**（ローカル向け`mix release`対応）では、`mix phx.server`を使わずに手元で動かせる自己完結型のリリース構成を整えます。
+Step 7では、`mix release.local`でローカル用のリリースを作れるようにしました。ビルド後は`_build/prod/rel/mosa_ide/bin/server`で起動できます。
 
 処理系本体に手を入れずとも、Elixirのプロセス管理とLiveView、Monaco Editorをうまく分担させれば実用的なローカルWeb IDEを作れます。
 

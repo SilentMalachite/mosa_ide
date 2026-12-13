@@ -643,14 +643,15 @@ export function initEditorShortcuts(options = {}) {
   }
 
   const onDocumentSubmit = (event) => {
-    if (event?.target?.id !== formId) return
+    const isDebugStart = event?.target?.id === "debug-start-form"
+    if (!isDebugStart && event?.target?.id !== formId) return
 
     // 実行中または IME 変換中のフォーム送信を二重防御で抑止する
     // 変換確定直後の時間ガードは keydown の Enter 誤送信のみに限定し、
     // 変換確定（blur）直後の実行ボタンクリックによる submit は妨げない
     // LiveView の window bubble リスナーへ到達しないよう伝播も止める
     if (
-      isQuerySubmissionDisabled(doc, { runButtonId }) ||
+      isQuerySubmissionDisabled(doc, { runButtonId: isDebugStart ? "start-debug-button" : runButtonId }) ||
       isImeComposingEvent(event, { isComposing: queryIme.isComposing === true })
     ) {
       event.preventDefault?.()

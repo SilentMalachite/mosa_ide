@@ -1,18 +1,11 @@
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
 import test from "node:test"
 import {
   attachPrologLanguageFeatures,
   resetLanguageFeaturesState,
 } from "../../assets/js/prolog_language_features.js"
 
-// mix compile 前でも、ビルドキャッシュに依存せず実際の Colocated Hook をテストする。
-const source = await readFile(
-  new URL("../../lib/mosa_ide_web/live/editor_live.ex", import.meta.url),
-  "utf8"
-)
-const [, script] = source.match(/<script[^>]*name="\.PrologEditorPersistence"[^>]*>([\s\S]*?)<\/script>/)
-const { default: persistence } = await import("data:text/javascript," + encodeURIComponent(script))
+import { PrologEditorPersistence as persistence } from "../../assets/js/editor_hooks.js"
 
 function createEditor() {
   let code = "initial."

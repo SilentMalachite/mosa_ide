@@ -14,5 +14,10 @@ while [ -L "$SELF" ] && [ "$HOPS" -lt 32 ]; do
   HOPS=$((HOPS + 1))
 done
 
+if [ -L "$SELF" ]; then
+  echo "bin/server: シンボリックリンクが循環しているか、上限の32段を超えています。" >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "$SELF")" && pwd)"
 PHX_SERVER=true exec "$SCRIPT_DIR/mosa_ide" start

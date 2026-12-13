@@ -150,3 +150,10 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
 - **完了条件**
   - `MIX_ENV=prod mix assets.deploy && MIX_ENV=prod mix release` でリリース成果物が生成でき、ローカルの `127.0.0.1` 上で `bin/server` から起動してエディタ表示・クエリ実行・補完が動作すること。
   - `mix format --check-formatted`、`mix compile --warnings-as-errors`、`mix test`、および `node --test test/js/*.mjs` が全件パスすること。
+
+## [再レビュー](docs/re_review_report.md)への対応
+
+- [x] F-1・F-2・F-4　Unicode 変数、改行後のルール本体、引用符のエスケープと数値を正しく識別する。
+- [x] F-3・F-6　日本語の「行 N 列 M」を抽出し、デバッグ開始時も読み込み警告、クエリ履歴、IME 変換中の送信抑止を有効にする。
+- [x] F-5・F-7　監視プロセス停止中のワーカー起動失敗を処理し、同一秒の上書き検出を保ちながら補完辞書の読み込みを削減する。
+- [x] F-8　起動スクリプト、Elixir の要件、画面表示とアクセシビリティを修正し、フックとエラー整形を分離して文書を更新する。

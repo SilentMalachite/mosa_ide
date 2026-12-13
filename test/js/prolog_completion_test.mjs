@@ -260,7 +260,7 @@ test.beforeEach(() => {
   resetCompletionState()
 })
 
-test("C-1: 変数先頭（[A-Z_]）入力時はすべての文脈で補完を抑止し、triggerCharacters に '_' を含めない", () => {
+test("変数入力時はすべての文脈で補完を抑止し、triggerCharacters に '_' を含めない", () => {
   assert.deepEqual(detectCompletionContext("foo(_", "foo(_"), {
     type: "suppressed",
     prefix: "_",
@@ -815,6 +815,35 @@ test("M-1: initPrologCompletion は event.detail.monaco / monacoLoader を優先
   }
 })
 
+test("Monarch は Unicode 変数・引用内の数値エスケープと倍化引用符・各種数値を区切る", () => {
+  const { monaco, getState } = createMockMonaco()
+  registerPrologLanguage(monaco, DEFAULT_LANGUAGE_ID)
+  const { unicode, tokenizer } = getState().monarchProvider
+  assert.equal(unicode, true)
+  // Monarch と同じく、登録パターンを先頭固定で再コンパイルして順番に適用する。
+  const rules = tokenizer.root.map(([pattern, token]) => [
+    new RegExp("^(?:" + pattern.source + ")", unicode ? "u" : ""), token,
+  ])
+  function firstToken(text) {
+    for (const [pattern, token] of rules) {
+      const match = text.match(pattern)
+      if (match) return [token, match[0]]
+    }
+  }
+  for (const name of ["Γ", "Ａ", "Ä", "ǅ値", "𐐀変数", "X𐐀"]) {
+    assert.deepEqual(firstToken(name + ","), ["variable", name])
+  }
+  for (const q of ["'", '"', "`"]) {
+    for (const body of ["\\x41\\", "\\101\\", "a" + q + q + "b", "\\" + q]) {
+      const quoted = q + body + q
+      assert.deepEqual(firstToken(quoted + ", Y = " + q + "b" + q), ["string", quoted])
+    }
+  }
+  for (const num of ["0xFF", "0o77", "0b10", "1.0e-5", "1E+3", "4.5", "12", "16'ff"]) {
+    assert.deepEqual(firstToken(num + "."), ["number", num])
+  }
+})
+
 test("R-1b: ISO 基数付き整数リテラルと全角空白がスキャナ・抽出・Monarch トークナイザで正しく扱われる", () => {
   // 1. クォート内誤認防止（16'ff / 2'1010 / 36'zZ / 02'10 の後でも通常コード扱い）
   assert.equal(isInsideCommentOrQuote("X is 16'ff, foo"), false)
@@ -850,7 +879,7 @@ test("R-1b: ISO 基数付き整数リテラルと全角空白がスキャナ・�
 
   const radixIndex = rootRules.findIndex(([pattern]) => pattern === PROLOG_RADIX_INTEGER_PATTERN)
   const decimalIndex = rootRules.findIndex(
-    ([pattern, token]) => token === "number" && pattern.source === "\\b\\d+(?:\\.\\d+)?\\b"
+    ([pattern, token]) => token === "number" && pattern.test("123")
   )
   assert.ok(radixIndex !== -1 && decimalIndex !== -1 && radixIndex < decimalIndex)
 

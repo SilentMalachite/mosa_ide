@@ -303,6 +303,17 @@ defmodule MosaIde.ProcessHelperTest do
   end
 
   describe "隔離ワーカー実行ヘルパー" do
+    test "Supervisor が開始前に停止していても呼び出し元を終了させない" do
+      {:ok, supervisor} = Task.Supervisor.start_link()
+      :ok = Supervisor.stop(supervisor)
+
+      assert {:error, {:worker_crashed, {:noproc, _}}} =
+               ProcessHelper.run_in_isolated_worker(
+                 [supervisor: supervisor, temp_prefix: "mosa_helper", crash_tag: :worker_crashed],
+                 fn _, _ -> flunk("停止後のワーカーが実行された") end
+               )
+    end
+
     test "run_in_isolated_worker/2 が専用一時ディレクトリを自動回収し、異常終了を crash_tag へ正規化する" do
       parent = self()
 

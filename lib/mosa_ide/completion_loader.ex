@@ -43,8 +43,8 @@ defmodule MosaIde.CompletionLoader do
   @doc """
   補完辞書を読み込み、静的カタログと動的抽出結果を統合した結果を返します。
 
-  読み取り上限内のファイル内容を毎回照合し、フィンガープリントが一致する場合は
-  再解析を省略して `from_cache: true` でキャッシュ済み結果を返します。
+  Unix では変更時刻が十分に古く、ファイル情報が一致する場合に本文の読み直しを省きます。
+  同一秒内の変更を区別できない場合は本文を照合し、一致すれば再解析を省きます。
 
   ## オプション
   - `:cache` - キャッシュの利用有無（既定 `true`）
@@ -121,20 +121,28 @@ defmodule MosaIde.CompletionLoader do
           library_dirs: [String.t()]
         }
   def discover_library_dirs(opts \\ []) when is_list(opts) do
+    {mosa_bin, dirs} = discover_libraries(opts)
+    %{mosa_bin: mosa_bin, library_dirs: Enum.map(dirs, &elem(&1, 0))}
+  end
+
+  defp discover_libraries(opts) do
     case Keyword.fetch(opts, :library_dirs) do
       {:ok, explicit_dirs} when is_list(explicit_dirs) ->
-        mosa_bin = resolve_explicit_mosa_bin(Keyword.get(opts, :mosa_bin))
-        %{mosa_bin: mosa_bin, library_dirs: normalize_existing_dirs(explicit_dirs)}
+        {resolve_explicit_mosa_bin(Keyword.get(opts, :mosa_bin)), list_libraries(explicit_dirs)}
 
       _other ->
         mosa_bin = resolve_mosa_bin(Keyword.get(opts, :mosa_bin))
-        mosa_lib_candidates = resolve_mosa_lib_candidates(Keyword.get(opts, :mosa_lib))
-        bin_lib_candidates = resolve_bin_lib_candidates(mosa_bin)
 
-        library_dirs =
-          normalize_existing_dirs(mosa_lib_candidates ++ bin_lib_candidates)
+        bin_dirs = resolve_bin_lib_candidates(mosa_bin)
 
-        %{mosa_bin: mosa_bin, library_dirs: library_dirs}
+        custom =
+          opts
+          |> Keyword.get(:mosa_lib)
+          |> resolve_mosa_lib_candidates()
+          |> list_libraries(bin_dirs)
+
+        dirs = Enum.uniq_by(custom ++ bin_dirs, &elem(&1, 0))
+        {mosa_bin, dirs}
     end
   end
 
@@ -172,25 +180,35 @@ defmodule MosaIde.CompletionLoader do
     max_file_bytes =
       normalize_positive_int(Keyword.get(opts, :max_file_bytes), @default_max_file_bytes)
 
-    %{mosa_bin: mosa_bin, library_dirs: library_dirs} = discover_library_dirs(opts)
-    snapshot = read_library_dirs(library_dirs, max_files, max_file_bytes)
-    fingerprint = compute_fingerprint(mosa_bin, snapshot, max_files, max_file_bytes)
+    {mosa_bin, dirs} = discover_libraries(opts)
+    started_at = System.os_time(:second)
+    index = index_library_files(dirs, max_files)
+    cached = if use_cache?, do: fetch_raw_cache(cache_id)
 
-    existing_cached = if use_cache?, do: fetch_raw_cache(cache_id), else: nil
+    key =
+      if use_cache? and stable_index?(index, started_at),
+        do: {CompletionCatalog.catalog_version(), mosa_bin, max_files, max_file_bytes, index}
 
-    case match_cached_bundle(existing_cached, fingerprint, use_cache? and allow_cache_hit?) do
-      {:hit, cached_bundle} ->
-        %{cached_bundle | result: %{cached_bundle.result | from_cache: true}}
+    if allow_cache_hit? and key != nil and match?(%{file_index: ^key}, cached) do
+      cached_result(cached)
+    else
+      snapshot = read_library_files(index, max_file_bytes)
+      fingerprint = compute_fingerprint(mosa_bin, snapshot, max_files, max_file_bytes)
+      hit? = allow_cache_hit? and match?(%{fingerprint: ^fingerprint}, cached)
 
-      :miss ->
-        result = extract_and_merge(mosa_bin, snapshot, fingerprint)
-        new_bundle = build_cache_bundle(fingerprint, result)
-
-        if use_cache? and not same_cached_bundle?(existing_cached, new_bundle) do
-          :persistent_term.put(cache_key(cache_id), new_bundle)
+      bundle =
+        if hit? do
+          cached
+        else
+          result = extract_and_merge(mosa_bin, snapshot, fingerprint)
+          build_cache_bundle(fingerprint, result)
         end
 
-        new_bundle
+      # 一時的な読み取り失敗をファイル情報だけでキャッシュしない。
+      file_index = if key && all_files_read?(snapshot), do: key
+      bundle = Map.put(bundle, :file_index, file_index)
+      if use_cache? and cached != bundle, do: :persistent_term.put(cache_key(cache_id), bundle)
+      if hit?, do: cached_result(bundle), else: bundle
     end
   rescue
     _error ->
@@ -202,27 +220,9 @@ defmodule MosaIde.CompletionLoader do
     :persistent_term.get(cache_key(cache_id), nil)
   end
 
-  defp match_cached_bundle(_cached, _fingerprint, false), do: :miss
-
-  defp match_cached_bundle(
-         %{fingerprint: fingerprint, result: _result, encoded_body: body, etag: etag} = bundle,
-         fingerprint,
-         true
-       )
-       when is_binary(body) and is_binary(etag) do
-    {:hit, bundle}
+  defp cached_result(bundle) do
+    %{bundle | result: %{bundle.result | from_cache: true}}
   end
-
-  defp match_cached_bundle(_cached, _fingerprint, true), do: :miss
-
-  defp same_cached_bundle?(
-         %{fingerprint: fp, result: old_res, encoded_body: body, etag: etag},
-         %{fingerprint: fp, result: new_res, encoded_body: body, etag: etag}
-       ) do
-    %{old_res | from_cache: false} == %{new_res | from_cache: false}
-  end
-
-  defp same_cached_bundle?(_existing, _incoming), do: false
 
   defp build_cache_bundle(fingerprint, result) do
     body =
@@ -287,35 +287,57 @@ defmodule MosaIde.CompletionLoader do
     }
   end
 
-  # 照合後に再度ファイルを開くと、途中の上書きでハッシュと解析内容がずれるため、
-  # 同じ読み取り結果を両方に使う。ファイル本文はキャッシュには保存しない。
-  defp read_library_dirs(library_dirs, max_files, max_file_bytes) do
-    {snapshot, _remaining} =
-      Enum.map_reduce(library_dirs, max_files, fn dir, remaining ->
-        case list_sorted_pl_files(dir) do
-          {:ok, filenames} ->
-            {taken, overflow} = Enum.split(filenames, remaining)
-            files = Enum.map(taken, &read_pl_candidate(dir, &1, max_file_bytes))
-            {{dir, files, length(overflow)}, remaining - length(taken)}
+  defp index_library_files(dirs, max_files) do
+    {index, _remaining} =
+      Enum.map_reduce(dirs, max_files, fn {dir, filenames}, remaining ->
+        {taken, overflow} = Enum.split(filenames, remaining)
 
-          {:error, _reason} ->
-            {{dir, [], 0}, remaining}
-        end
+        files =
+          Enum.map(taken, fn name ->
+            path = Path.join(dir, name)
+            {path, resolve_safe_pl_file(path, dir)}
+          end)
+
+        {{dir, files, length(overflow)}, remaining - length(taken)}
       end)
 
-    snapshot
+    index
   end
 
-  defp read_pl_candidate(dir, filename, max_file_bytes) do
-    candidate = Path.join(dir, filename)
+  # Unix の ctime は mtime を復元しても変わるが、File.Stat の精度は秒単位。
+  # 読み取り前から時刻が確定していたファイルだけを次回の照合に使う。
+  defp stable_index?(index, started_at) do
+    match?({:unix, _}, :os.type()) and
+      Enum.all?(index, fn {_dir, files, _overflow} ->
+        Enum.all?(files, fn
+          {_, {:ok, _, stat}} -> stat.ctime > 0 and stat.ctime < started_at - 1
+          _ -> false
+        end)
+      end)
+  end
 
-    result =
-      with {:ok, real_file} <- resolve_safe_pl_file(candidate, dir),
-           {:ok, content} <- read_bounded_file(real_file, max_file_bytes) do
-        {:ok, real_file, content}
-      end
+  defp all_files_read?(snapshot) do
+    Enum.all?(snapshot, fn {_dir, files, _overflow} ->
+      Enum.all?(files, &match?({_, {:ok, _, _}}, &1))
+    end)
+  end
 
-    {candidate, result}
+  # 本文のハッシュ計算と解析には同じ読み取り結果を使う。
+  defp read_library_files(index, max_file_bytes) do
+    Enum.map(index, fn {dir, files, overflow} ->
+      results =
+        Enum.map(files, fn {path, entry} ->
+          result =
+            with {:ok, real_file, stat} <- entry,
+                 {:ok, content} <- read_bounded_file(real_file, stat.size, max_file_bytes) do
+              {:ok, real_file, content}
+            end
+
+          {path, result}
+        end)
+
+      {dir, results, overflow}
+    end)
   end
 
   defp process_pl_candidate({candidate, result}, state) do
@@ -350,17 +372,23 @@ defmodule MosaIde.CompletionLoader do
     end
   end
 
+  # dir は実体パスに解決済み。直下の通常ファイルは親階層を再走査しない。
   defp resolve_safe_pl_file(candidate, real_root) do
-    case MosaBin.resolve_real_path(candidate) do
-      {:ok, real_file} ->
-        if path_within_root?(real_file, real_root) and File.regular?(real_file) do
-          {:ok, real_file}
+    case File.lstat(candidate, time: :posix) do
+      {:ok, %{type: :regular} = stat} ->
+        {:ok, candidate, %{stat | atime: nil}}
+
+      {:ok, %{type: :symlink}} ->
+        with {:ok, real_file} <- MosaBin.resolve_real_path(candidate),
+             true <- path_within_root?(real_file, real_root),
+             {:ok, %{type: :regular} = stat} <- File.lstat(real_file, time: :posix) do
+          {:ok, real_file, %{stat | atime: nil}}
         else
-          {:error, :outside_root}
+          _ -> {:error, :invalid_symlink}
         end
 
-      :error ->
-        {:error, :invalid_symlink}
+      _ ->
+        {:error, :not_regular_file}
     end
   end
 
@@ -373,23 +401,10 @@ defmodule MosaIde.CompletionLoader do
       Enum.take(file_parts, length(root_parts)) == root_parts
   end
 
-  defp read_bounded_file(real_file, max_file_bytes) do
-    case File.stat(real_file) do
-      {:ok, %File.Stat{type: :regular, size: size}} when size <= max_file_bytes ->
-        read_fd_bounded(real_file, max_file_bytes)
+  defp read_bounded_file(_real_file, size, max_file_bytes) when size > max_file_bytes,
+    do: {:error, :file_too_large}
 
-      {:ok, %File.Stat{type: :regular}} ->
-        {:error, :file_too_large}
-
-      {:ok, %File.Stat{}} ->
-        {:error, :not_regular_file}
-
-      {:error, reason} ->
-        {:error, {:stat_failed, reason}}
-    end
-  end
-
-  defp read_fd_bounded(real_file, max_file_bytes) do
+  defp read_bounded_file(real_file, _size, max_file_bytes) do
     case :file.open(real_file, [:read, :raw, :binary]) do
       {:ok, fd} ->
         try do
@@ -418,15 +433,12 @@ defmodule MosaIde.CompletionLoader do
   defp list_sorted_pl_files(dir) do
     case File.ls(dir) do
       {:ok, entries} ->
-        pl_files =
-          entries
-          |> Enum.filter(&String.ends_with?(&1, ".pl"))
-          |> Enum.sort()
+        entries
+        |> Enum.filter(&String.ends_with?(&1, ".pl"))
+        |> Enum.sort()
 
-        {:ok, pl_files}
-
-      {:error, reason} ->
-        {:error, reason}
+      {:error, _reason} ->
+        []
     end
   end
 
@@ -509,33 +521,28 @@ defmodule MosaIde.CompletionLoader do
       end
       |> Enum.uniq()
 
-    direct_libs = Enum.map(bin_dirs, &Path.join(&1, "lib"))
-    parent_libs = Enum.map(bin_dirs, &Path.expand("../lib", &1))
+    direct = bin_dirs |> Enum.map(&Path.join(&1, "lib")) |> list_libraries()
 
-    cond do
-      Enum.any?(direct_libs, &has_pl_files?/1) ->
-        Enum.filter(direct_libs, &has_pl_files?/1)
+    case Enum.reject(direct, fn {_, names} -> names == [] end) do
+      [] ->
+        parents = bin_dirs |> Enum.map(&Path.expand("../lib", &1)) |> list_libraries()
 
-      Enum.any?(parent_libs, &has_pl_files?/1) ->
-        Enum.filter(parent_libs, &has_pl_files?/1)
+        case Enum.reject(parents, fn {_, names} -> names == [] end) do
+          [] -> direct
+          found -> found
+        end
 
-      true ->
-        Enum.filter(direct_libs, &existing_dir?/1)
+      found ->
+        found
     end
   end
 
-  defp normalize_existing_dirs(candidates) do
-    candidates
-    |> Enum.reduce([], fn candidate, acc ->
-      case resolve_real_dir(candidate) do
-        {:ok, real_dir} ->
-          if real_dir in acc, do: acc, else: [real_dir | acc]
+  defp list_libraries(candidates, listed \\ []) do
+    dirs = for path <- candidates, {:ok, dir} <- [resolve_real_dir(path)], uniq: true, do: dir
 
-        :error ->
-          acc
-      end
+    Enum.map(dirs, fn dir ->
+      List.keyfind(listed, dir, 0) || {dir, list_sorted_pl_files(dir)}
     end)
-    |> Enum.reverse()
   end
 
   defp resolve_real_dir(dir) when is_binary(dir) do
@@ -553,17 +560,6 @@ defmodule MosaIde.CompletionLoader do
   end
 
   defp resolve_real_dir(_other), do: :error
-
-  defp existing_dir?(path), do: resolve_real_dir(path) != :error
-
-  defp has_pl_files?(path) do
-    with {:ok, real_dir} <- resolve_real_dir(path),
-         {:ok, pl_files} <- list_sorted_pl_files(real_dir) do
-      pl_files != []
-    else
-      _other -> false
-    end
-  end
 
   # ---- Prolog 逐次字句解析（文単位トークナイザ）----
 
@@ -747,12 +743,9 @@ defmodule MosaIde.CompletionLoader do
     end
   end
 
-  defp classify_ident_token(first_cp, word)
-       when first_cp in ?A..?Z or first_cp == ?_ do
-    {:var, word}
+  defp classify_ident_token(first_cp, word) do
+    if PrologLexer.var_start_char?(first_cp), do: {:var, word}, else: {:atom, word}
   end
-
-  defp classify_ident_token(_first_cp, word), do: {:atom, word}
 
   defp skip_line_comment(<<?\n, rest::binary>>), do: rest
   defp skip_line_comment(<<_c::utf8, rest::binary>>), do: skip_line_comment(rest)

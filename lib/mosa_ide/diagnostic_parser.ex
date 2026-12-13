@@ -24,12 +24,13 @@ defmodule MosaIde.DiagnosticParser do
   @detail_location_regex ~r/^\s*(\d+)(?::(\d+)(?:-(\d+))?)?[:：]\s*(.*)$/u
   @en_line_col_regex ~r/\bline\s+(\d+)(?:\s*[,:]?\s*(?:col(?:umn)?|char(?:acter)?)\s+(\d+))?/i
   @ja_line_col_regex ~r/(\d+)\s*行目(?:\s*[、,：:\s]\s*(\d+)\s*列目?)?/u
+  @ja_prefix_line_col_regex ~r/(?:^|[\s:：、,])行\s*(\d+)(?:\s*[、,：:]?\s*列\s*(\d+))?(?=[\s、,：:]|$)/u
   @other_pl_file_regex ~r/(?:^|[\s"'(\[\/\\])([A-Za-z0-9_.\-\p{L}]+\.pl)(?=$|[\s"'\)\]:,：])/u
   @warning_prefix_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:warning|警告|注意)(?:\b|\s*[:：\-])/iu
-  # ファイル名を伴わない `line N` / `N行目` を対象ファイルの行とみなすのは、構文エラー表記で始まる行に限定する
+  # ファイル名を伴わない行番号を対象ファイルの行とみなすのは、構文エラー表記で始まる行に限定する
   @implicit_syntax_error_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:(?:error|エラー)\s*[:：]\s*)?(?:syntax\s+error|構文エラー)/iu
   # ファイル名の後には失敗したゴールも出力される。位置表記または診断種別で始まる場合だけ行番号を探す。
-  @detail_diagnostic_prefix_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:(?:error|warning|エラー|警告|注意)\s*[:：\-]|line\s+\d+\b|\d+\s*行目(?=[\s、,：:]|$))/iu
+  @detail_diagnostic_prefix_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:(?:error|warning|エラー|警告|注意)\s*[:：\-]|line\s+\d+\b|\d+\s*行目(?=[\s、,：:]|$)|行\s*\d+(?=列|[\s、,：:]|$))/iu
 
   @type source :: :consult | :debug | :test | :build
   @type severity :: :error | :warning
@@ -362,9 +363,9 @@ defmodule MosaIde.DiagnosticParser do
   end
 
   defp parse_fallback_line_pattern(text, source, config) do
-    cond do
-      match = Regex.run(@en_line_col_regex, text) ->
-        [_full, line_str | rest] = match
+    case Regex.run(@ja_prefix_line_col_regex, text) || Regex.run(@en_line_col_regex, text) ||
+           Regex.run(@ja_line_col_regex, text) do
+      [_full, line_str | rest] ->
         col_str = List.first(rest) || ""
 
         case build_diagnostic(source, line_str, col_str, "", text, text, config) do
@@ -372,16 +373,7 @@ defmodule MosaIde.DiagnosticParser do
           :nomatch -> []
         end
 
-      match = Regex.run(@ja_line_col_regex, text) ->
-        [_full, line_str | rest] = match
-        col_str = List.first(rest) || ""
-
-        case build_diagnostic(source, line_str, col_str, "", text, text, config) do
-          {:ok, diag} -> [diag]
-          :nomatch -> []
-        end
-
-      true ->
+      nil ->
         []
     end
   end

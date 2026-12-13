@@ -289,7 +289,7 @@ function inspectTokenAtExactIndex(lineContent, rawIdx) {
 
     const name = lineContent.slice(startIdx, endIdx)
     const firstCp = name.codePointAt(0)
-    // 変数（[A-Z_] 始まり）および数値リテラル上では隣接記号や直前トークンへ誤爆しないようブロックする
+    // 変数および数値リテラル上では隣接記号や直前トークンへの誤反応を防ぐ
     if (
       isVariableStartCodePoint(firstCp) ||
       (firstCp >= 0x30 && firstCp <= 0x39)
@@ -443,7 +443,7 @@ export function extractPredicateTargetAtPosition(model, position) {
   }
   const bounded = readTextBeforeCursorBounded(model, tokenStartPosition)
   if (bounded.text === null) return null
-  const { inside, moduleName } = scanPrologPrefix(bounded.text)
+  const { inside, moduleName, directive } = scanPrologPrefix(bounded.text)
   if (inside) {
     return null
   }
@@ -463,7 +463,7 @@ export function extractPredicateTargetAtPosition(model, position) {
         : null
     if (libMatch && (!prevBeforeLib || !isPrologIdentCodePoint(prevBeforeLib.cp))) {
       contextKind = "library"
-    } else if (/^\s*:-\s*$/.test(beforeToken)) {
+    } else if (directive) {
       contextKind = "directive"
     } else if (
       !token.isSymbol &&

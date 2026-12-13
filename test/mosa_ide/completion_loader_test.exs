@@ -22,6 +22,19 @@ defmodule MosaIde.CompletionLoaderTest do
   end
 
   describe "parse_module_source/1" do
+    test "大文字やタイトルケースで始まるモジュール名・述語名は引用が必要" do
+      for name <- ["Γ", "Ａ", "Ä", "ǅ値", "𐐀"] do
+        assert {:error, :invalid_module_directive} =
+                 CompletionLoader.parse_module_source(":- module(#{name}, []).")
+
+        assert {:error, :invalid_module_directive} =
+                 CompletionLoader.parse_module_source(":- module(x, [#{name}/1]).")
+
+        assert {:ok, %{module: ^name, exports: [{^name, 1}]}} =
+                 CompletionLoader.parse_module_source(":- module('#{name}', ['#{name}'/1]).")
+      end
+    end
+
     test "述語と DCG 規則は展開後のアリティが mosa の上限 1024 以内であること" do
       assert {:ok, %{exports: [{"pred", 1024}, {"rule", 1024}]}} =
                CompletionLoader.parse_module_source(":- module(x,[pred/1024,rule//1022]).")
@@ -462,6 +475,32 @@ defmodule MosaIde.CompletionLoaderTest do
   end
 
   describe "キャッシュとパス探索" do
+    test "キャッシュ後もリンクの実体を検証し、ルート外に変更された候補を除外する", %{
+      tmp_dir: tmp_dir,
+      cache_id: cache_id
+    } do
+      root = Path.join(tmp_dir, "lib")
+      nested = Path.join(root, "sub")
+      File.mkdir_p!(nested)
+      target = Path.join(nested, "inside.pl")
+      outside = Path.join(tmp_dir, "outside.pl")
+      link = Path.join(root, "alias.pl")
+      File.write!(target, ":- module(inside_mod, [inside_pred/1]).")
+      File.write!(outside, ":- module(outside_mod, [outside_pred/1]).")
+      File.ln_s!("sub/inside.pl", link)
+      opts = [library_dirs: [root], cache_id: cache_id]
+      assert %{loaded_files: [^target]} = CompletionLoader.load(opts)
+      assert CompletionLoader.load(opts).from_cache
+
+      File.rm!(link)
+      File.ln_s!(outside, link)
+      result = CompletionLoader.load(opts)
+      refute result.from_cache
+      assert result.skipped_files == [link]
+      assert result.loaded_files == []
+      refute Enum.any?(result.items, &(&1.module in ["inside_mod", "outside_mod"]))
+    end
+
     test "同じサイズと更新日時でも内容の変更で補完候補と ETag を更新し、reload/1・clear_cache/1 も動作する", %{
       tmp_dir: tmp_dir,
       cache_id: cache_id

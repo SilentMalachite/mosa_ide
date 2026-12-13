@@ -3,6 +3,11 @@ defmodule MosaIde.PrologLexerTest do
 
   alias MosaIde.PrologLexer
 
+  test "var_start_char?/1 は大文字・タイトルケース・アンダースコアだけを受け入れる" do
+    for ch <- [?A, ?_, ?Γ, ?Ａ, ?Ä, ?ǅ, ?𐐀], do: assert(PrologLexer.var_start_char?(ch))
+    for ch <- [?a, ?γ, ?ä, ?親, ?0, ?！, 0xD800], do: refute(PrologLexer.var_start_char?(ch))
+  end
+
   describe "ident_char?/1 と graphic_char?/1" do
     test "ASCII・日本語識別子文字と区切り文字・全角記号を正しく識別する" do
       for ch <- [?a, ?z, ?A, ?Z, ?0, ?9, ?_, ?あ, ?漢, ?カ] do

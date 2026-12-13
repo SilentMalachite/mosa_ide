@@ -334,6 +334,44 @@ test("カーソル下述語・アリティ（単一行／複数行／インジ�
   assert.equal(varTarget, null)
 })
 
+test("Unicode 大文字・タイトルケースの変数は補完、ホバー、述語の定義抽出から除く", () => {
+  for (const name of ["Γ", "Ａ", "Ä", "ǅ値", "𐐀"]) {
+    const code = name + "(1)."
+    assert.deepEqual(extractUserDefinedPredicates(code), [])
+    assert.deepEqual(extractUserPredicateDefinitions(code), [])
+    assert.equal(extractPredicateTargetAtPosition(createMockModel(code), {
+      lineNumber: 1, column: 1,
+    }), null)
+    assert.equal(detectCompletionContext("p(" + name, "p(" + name).type, "suppressed")
+  }
+  assert.deepEqual(extractUserDefinedPredicates("γ(Γ).").map(item => item.name), ["γ"])
+})
+
+test("改行後のルール本体と文頭のディレクティブを補完・ホバー・定義ジャンプで区別する", () => {
+  const head = "parent(a, b).\ngrandparent(X, Z) % .\n  /* . */\n"
+  const code = head + "  :- parent(X, Z)."
+  const model = createMockModel(code)
+  const position = { lineNumber: 4, column: 8 }
+  const target = extractPredicateTargetAtPosition(model, position)
+  assert.equal(target.contextKind, "general")
+  const hover = resolveHoverItems({
+    target, catalogItems: SAMPLE_CATALOG, userDefinitions: extractUserPredicateDefinitions(code),
+  })
+  assert.equal(hover[0].name, "parent")
+  assert.deepEqual(findDefinitionsAtPosition(model, position).map(loc => loc.range.startLineNumber), [1])
+  for (const prefix of ["  :- ", "  :- par"]) {
+    assert.equal(detectCompletionContext(head + prefix, prefix).type, "general")
+  }
+  for (const before of ["q('.')\n", "X =.. \n", "p(0'.)\n"]) {
+    assert.equal(detectCompletionContext(before + ":- par", ":- par").type, "general")
+  }
+  const directive = "p(a)./* . */\n% comment\n  :- /* . */ dynamic(p/1)."
+  assert.equal(detectCompletionContext(directive.split("dynamic")[0] + "dy", "  :- /* . */ dy").type, "directive")
+  assert.equal(extractPredicateTargetAtPosition(createMockModel(directive), {
+    lineNumber: 3, column: 16,
+  }).contextKind, "directive")
+})
+
 test("コメント・クォート内の識別子および区切り記号ではホバー・定義対象を返さないこと", () => {
   const code = [
     "% member(X, Y) in line comment",
