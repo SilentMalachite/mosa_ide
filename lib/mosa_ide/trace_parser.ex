@@ -318,12 +318,26 @@ defmodule MosaIde.TraceParser do
   defp choose_inline_candidate(_cleaned, []), do: :nomatch
 
   defp choose_inline_candidate(cleaned, candidates) do
-    {pos, entry} =
-      Enum.find(candidates, fn {_pos, entry} -> balanced_single_quotes?(entry.goal) end) ||
-        Enum.find(candidates, fn {pos, _entry} -> pos == 0 end) ||
-        hd(candidates)
+    # 候補は右から順に並ぶ。行頭のポートはゴールが途中でも採用する。
+    preferred =
+      Enum.find(candidates, fn {pos, entry} -> pos == 0 or balanced_single_quotes?(entry.goal) end)
 
-    {:ok, binary_part(cleaned, 0, pos), entry}
+    {pos, entry} = preferred || hd(candidates)
+    prefix = binary_part(cleaned, 0, pos)
+
+    # 最右候補へのフォールバック時、X = ' Call: (1) foo' の引用内はポートではない。
+    if is_nil(preferred) and inside_quoted_binding?(prefix) do
+      :nomatch
+    else
+      {:ok, prefix, entry}
+    end
+  end
+
+  defp inside_quoted_binding?(prefix) do
+    case Regex.run(@choice_binding_regex, prefix) do
+      [binding] -> not balanced_single_quotes?(binding)
+      nil -> false
+    end
   end
 
   defp detect_normalized_prompt(normalized) do

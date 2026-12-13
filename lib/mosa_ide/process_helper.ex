@@ -161,13 +161,33 @@ defmodule MosaIde.ProcessHelper do
 
   @doc """
   `Port.open/2` を安全に呼び出し、起動エラーを `{:error, {:spawn_failed, reason}}` へ正規化します。
+  作業ディレクトリを変更する場合、親から継承する相対パスの `MOSA_LIB` は起動前に解決します。
   """
   @spec safe_open_port(String.t(), list()) :: {:ok, port()} | {:error, {:spawn_failed, term()}}
   def safe_open_port(executable, port_opts) when is_binary(executable) and is_list(port_opts) do
-    {:ok, Port.open({:spawn_executable, executable}, port_opts)}
+    {:ok, Port.open({:spawn_executable, executable}, resolve_mosa_lib(port_opts))}
   rescue
     e in ArgumentError -> {:error, {:spawn_failed, e.message}}
     e in ErlangError -> {:error, {:spawn_failed, e.original}}
+  end
+
+  defp resolve_mosa_lib(port_opts) do
+    with true <- List.keymember?(port_opts, :cd, 0),
+         value when is_binary(value) <- System.get_env("MOSA_LIB"),
+         path = String.trim(value),
+         :relative <- Path.type(path),
+         {:env, env} when is_list(env) <- List.keyfind(port_opts, :env, 0, {:env, []}),
+         false <- List.keymember?(env, ~c"MOSA_LIB", 0) or List.keymember?(env, "MOSA_LIB", 0),
+         {:ok, resolved} <- MosaBin.resolve_real_path(path) do
+      List.keystore(
+        port_opts,
+        :env,
+        0,
+        {:env, [{~c"MOSA_LIB", String.to_charlist(resolved)} | env]}
+      )
+    else
+      _ -> port_opts
+    end
   end
 
   @doc """
@@ -791,69 +811,48 @@ defmodule MosaIde.ProcessHelper do
         {:error, :cancelled}
     after
       0 ->
-        if stderr_exceeded?(stderr_path, byte_size(buffer), max_bytes) do
-          stop_port_by_strategy(port, os_pid, kill_tree?)
-          {:error, :output_overflow}
-        else
-          remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+        # receive の after 0 は受信済みメッセージを優先する。出力が途切れない場合も
+        # 期限が来たら次のチャンクを処理せず停止する。
+        remaining = deadline - System.monotonic_time(:millisecond)
 
-          wait_ms =
-            if is_binary(stderr_path) do
-              min(remaining, @stderr_poll_interval_ms)
-            else
-              remaining
-            end
+        cond do
+          remaining <= 0 ->
+            stop_port_by_strategy(port, os_pid, kill_tree?)
+            {:error, timeout_reason}
 
-          receive do
-            {:DOWN, ref, :process, _pid, _reason}
-            when ref == caller_ref or (is_reference(owner_ref) and ref == owner_ref) ->
-              stop_port_by_strategy(port, os_pid, kill_tree?)
-              {:error, :cancelled}
+          stderr_exceeded?(stderr_path, byte_size(buffer), max_bytes) ->
+            stop_port_by_strategy(port, os_pid, kill_tree?)
+            {:error, :output_overflow}
 
-            {:EXIT, _pid, reason} when is_shutdown_reason(reason) ->
-              stop_port_by_strategy(port, os_pid, kill_tree?)
-              {:error, :cancelled}
-
-            {^port, {:data, chunk}} ->
-              new_buffer = buffer <> chunk
-
-              if byte_size(new_buffer) > max_bytes do
-                stop_port_by_strategy(port, os_pid, kill_tree?)
-                {:error, :output_overflow}
+          true ->
+            wait_ms =
+              if is_binary(stderr_path) do
+                min(remaining, @stderr_poll_interval_ms)
               else
-                do_collect_port_output(
-                  port,
-                  os_pid,
-                  new_buffer,
-                  deadline,
-                  max_bytes,
-                  caller_ref,
-                  owner_ref,
-                  timeout_reason,
-                  stderr_path,
-                  kill_tree?
-                )
+                remaining
               end
 
-            {^port, {:exit_status, status}} ->
-              safe_close_port(port)
-              {:ok, status, buffer}
-          after
-            wait_ms ->
-              cond do
-                stderr_exceeded?(stderr_path, byte_size(buffer), max_bytes) ->
+            receive do
+              {:DOWN, ref, :process, _pid, _reason}
+              when ref == caller_ref or (is_reference(owner_ref) and ref == owner_ref) ->
+                stop_port_by_strategy(port, os_pid, kill_tree?)
+                {:error, :cancelled}
+
+              {:EXIT, _pid, reason} when is_shutdown_reason(reason) ->
+                stop_port_by_strategy(port, os_pid, kill_tree?)
+                {:error, :cancelled}
+
+              {^port, {:data, chunk}} ->
+                new_buffer = buffer <> chunk
+
+                if byte_size(new_buffer) > max_bytes do
                   stop_port_by_strategy(port, os_pid, kill_tree?)
                   {:error, :output_overflow}
-
-                System.monotonic_time(:millisecond) >= deadline ->
-                  stop_port_by_strategy(port, os_pid, kill_tree?)
-                  {:error, timeout_reason}
-
-                true ->
+                else
                   do_collect_port_output(
                     port,
                     os_pid,
-                    buffer,
+                    new_buffer,
                     deadline,
                     max_bytes,
                     caller_ref,
@@ -862,8 +861,29 @@ defmodule MosaIde.ProcessHelper do
                     stderr_path,
                     kill_tree?
                   )
-              end
-          end
+                end
+
+              {^port, {:exit_status, status}} ->
+                safe_close_port(port)
+
+                if System.monotonic_time(:millisecond) >= deadline,
+                  do: {:error, timeout_reason},
+                  else: {:ok, status, buffer}
+            after
+              wait_ms ->
+                do_collect_port_output(
+                  port,
+                  os_pid,
+                  buffer,
+                  deadline,
+                  max_bytes,
+                  caller_ref,
+                  owner_ref,
+                  timeout_reason,
+                  stderr_path,
+                  kill_tree?
+                )
+            end
         end
     end
   end

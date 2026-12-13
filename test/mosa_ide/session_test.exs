@@ -50,6 +50,30 @@ defmodule MosaIde.SessionTest do
       assert {:ok, "X = '?- '."} = Session.query(session, "X = '?- '.")
     end
 
+    test "debug/0 の前後でセッション状態を保ち、複数解と出力中のプロンプトを区別する" do
+      session = start_supervised!(Session)
+      os_pid = Session.os_pid(session)
+
+      assert {:ok, "true."} = Session.query(session, "assertz(saved(ok)).")
+      assert {:ok, "true."} = Session.query(session, "debug.")
+      assert {:ok, "X = 1."} = Session.query(session, "X = 1 ; X = 2.")
+      assert {:ok, "[debug] ?- \ntrue."} = Session.query(session, "write('[debug] ?- '), nl.")
+      assert {:ok, "true."} = Session.query(session, "nodebug.")
+      assert {:ok, "X = ok."} = Session.query(session, "saved(X).")
+      assert Session.os_pid(session) == os_pid
+    end
+
+    test "trace/0 と notrace/0 の切替時に内部の完了確認コマンドがトレースで停止しない" do
+      session = start_supervised!(Session)
+
+      # system: の演算子を無効にしても内部コマンドは引き続き実行できる。
+      assert {:ok, "true."} = Session.query(session, "op(0, xfy, ':').")
+      assert {:ok, "true."} = Session.query(session, "trace.")
+      assert {:ok, "true."} = Session.query(session, "notrace.")
+      assert {:ok, "true."} = Session.query(session, "nodebug.")
+      assert {:ok, "X = ok."} = Session.query(session, "X = ok.")
+    end
+
     test "構文エラーや未定義述語のメッセージを取得した後もセッションを継続できる" do
       session = start_supervised!(Session)
 
@@ -529,6 +553,27 @@ defmodule MosaIde.SessionTest do
       assert {:ok, ""} = Session.consult(session, "")
       assert {:ok, out} = Session.query(session, "p(X).")
       assert out =~ "existence_error"
+    end
+
+    test "空白なしの run:-lists:member でも同名のローカル述語と呼び分けられる" do
+      session = start_supervised!(Session)
+
+      code = """
+      :- use_module(library(lists), []).
+      member(_, _) :- fail.
+      run:-lists:member(1, [1]).
+      """
+
+      assert {:ok, _} = Session.consult(session, code)
+      assert {:ok, "false."} = Session.query(session, "member(1, [1]).")
+      assert {:ok, "true."} = Session.query(session, "run.")
+    end
+
+    test "consult/3 の debug 指令でプロンプトが変わっても読み込んだ述語を実行できる" do
+      session = start_supervised!(Session)
+
+      assert {:ok, ""} = Session.consult(session, ":- debug.\nloaded(ok).\n")
+      assert {:ok, "X = ok."} = Session.query(session, "loaded(X).")
     end
 
     test "consult/3 の入力検証・読み込み失敗・読み込み中タイムアウト復旧・reset 時の main.pl 削除が動作する" do

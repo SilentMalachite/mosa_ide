@@ -413,6 +413,22 @@ defmodule MosaIdeWeb.EditorLiveTest do
       refute has_element?(view, "#output-empty-state")
     end
 
+    test "末尾が空白の文字コードを実行後も入力欄に保持し、そのまま再実行できる", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/editor")
+      query = "X is 0' "
+
+      view |> form("#query-form", query: %{expression: query}) |> render_submit()
+      html = render_async(view, 5_000)
+      assert has_element?(view, "#output-entry-1", "X = 32.")
+
+      input = html |> LazyHTML.from_fragment() |> LazyHTML.query("#prolog-query")
+      assert LazyHTML.attribute(input, "value") == [query]
+
+      view |> form("#query-form") |> render_submit()
+      render_async(view, 5_000)
+      assert has_element?(view, "#output-entry-2", "X = 32.")
+    end
+
     test "エディタコードの変更・日本語UTF-8・述語の置換および削除が再読み込みで反映されること", %{
       conn: conn
     } do
@@ -483,9 +499,14 @@ defmodule MosaIdeWeb.EditorLiveTest do
     } do
       {:ok, view, _html} = live(conn, ~p"/editor")
 
-      # 複数ゴールエラー
-      render_hook(view, "run_query", %{"query" => %{"expression" => "X = 1. Y = 2."}})
+      # 受理できないクエリでは、読み込み時の副作用も発生させない。
+      render_hook(view, "run_query", %{
+        "query" => %{"expression" => "X = 1. Y = 2.", "code" => ":- assertz(unexpected_load)."}
+      })
+
       assert render_async(view, 5_000) =~ "1 回の実行につき 1 つのクエリ（ゴール）のみ指定できます。"
+      session = :sys.get_state(view.pid).socket.assigns.session_pid
+      assert {:ok, "false."} = Session.query(session, "current_predicate(unexpected_load/0).")
 
       # 未閉じ引用符エラー
       render_hook(view, "run_query", %{"query" => %{"expression" => "X = 'abc"}})
@@ -1756,6 +1777,15 @@ defmodule MosaIdeWeb.EditorLiveTest do
       assert has_element?(view, "#debug-error-alert", "クエリが長すぎます（最大 4096 文字まで）。")
       assert has_element?(view, "#debug-status-badge", "一時停止")
       assert has_element?(view, "#debug-step-creep")
+
+      for expression <- ["p(X). true.", "p('abc", "% comment"] do
+        render_hook(view, "start_debug", %{"debug" => %{"expression" => expression}})
+        _ = render_async(view, 5_000)
+        assert has_element?(view, "#debug-error-alert")
+        assert has_element?(view, "#debug-trace-entry-1[data-current=\"true\"]")
+        assert has_element?(view, "#debug-step-creep")
+        assert has_element?(view, "#debug-step-abort")
+      end
 
       # そのままステップ実行を継続でき、エラー表示が解消されること
       view |> element("#debug-step-creep") |> render_click()
@@ -3188,7 +3218,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
 
       for {event, params} <- [
             {"clear_editor_diagnostics", %{}},
-            {"load_preset", %{"preset" => "lists"}}
+            {"load_preset", %{"preset" => "lists", "load_seq" => "1"}}
           ] do
         {:noreply, edited} = MosaIdeWeb.EditorLive.handle_event(event, params, socket)
 
@@ -3462,6 +3492,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
 
       assert has_element?(view, "#editor-file-toolbar[role=\"toolbar\"]")
       assert has_element?(view, "form#preset-form")
+      assert has_element?(view, ~s(#preset-form input[type="hidden"][name="load_seq"]))
       assert has_element?(view, "select#sample-preset-select[name=\"preset\"]")
       assert has_element?(view, "button#load-preset-button[type=\"submit\"]", "サンプル読込")
 
@@ -3500,7 +3531,7 @@ defmodule MosaIdeWeb.EditorLiveTest do
       end
     end
 
-    test "サンプルプリセット切替で prolog:load_preset・推奨クエリ反映・診断クリアが実行されること", %{
+    test "サンプル読込は要求番号と推奨クエリを Hook に返し、診断をクリアする", %{
       conn: conn
     } do
       {:ok, view, initial_html} = live(conn, ~p"/editor")
@@ -3518,11 +3549,12 @@ defmodule MosaIdeWeb.EditorLiveTest do
         html =
           view
           |> form("#preset-form", %{"preset" => preset_id})
-          |> render_submit()
+          |> render_submit(%{"load_seq" => "42"})
 
         assert_push_event(view, "prolog:diagnostics", %{markers: []})
 
         assert_push_event(view, "prolog:load_preset", %{
+          load_seq: "42",
           id: ^preset_id,
           label: ^expected_label,
           code: code,
@@ -3531,15 +3563,10 @@ defmodule MosaIdeWeb.EditorLiveTest do
 
         assert String.contains?(code, expected_code_fragment)
 
-        doc = LazyHTML.from_fragment(html)
-
-        assert doc |> LazyHTML.query("input#prolog-query") |> LazyHTML.attribute("value") == [
-                 expected_query
-               ]
-
-        assert doc |> LazyHTML.query("input#debug-expression") |> LazyHTML.attribute("value") == [
-                 expected_query
-               ]
+        # 応答が最新かを Hook が判定する前に DOM 差分でクエリを上書きしない。
+        for id <- ["prolog-query", "debug-expression"] do
+          assert has_element?(view, ~s|input##{id}[value="grandparent(alice, Who)."]|)
+        end
 
         assert has_element?(
                  view,
@@ -3556,11 +3583,12 @@ defmodule MosaIdeWeb.EditorLiveTest do
       _ =
         view
         |> element("#preset-form")
-        |> render_submit(%{"preset" => "non_existent"})
+        |> render_submit(%{"preset" => "non_existent", "load_seq" => "1"})
 
       refute_push_event(view, "prolog:load_preset", %{})
 
-      _ = render_hook(view, "load_preset", %{"preset" => 123})
+      _ = render_hook(view, "load_preset", %{"preset" => 123, "load_seq" => "1"})
+      _ = render_hook(view, "load_preset", %{"preset" => "lists", "load_seq" => []})
       _ = render_hook(view, "load_preset", %{})
       refute_push_event(view, "prolog:load_preset", %{})
 
@@ -3571,13 +3599,14 @@ defmodule MosaIdeWeb.EditorLiveTest do
              ]
     end
 
-    test "clear_editor_diagnostics は診断がない場合は不要な push_event を送らず、診断がある場合のみクリアすること", %{
+    test "clear_editor_diagnostics は毎回要求番号を返し、診断があるときだけマーカーを消去すること", %{
       conn: conn
     } do
       {:ok, view, _html} = live(conn, ~p"/editor")
 
-      # 診断が空のときは不要なイベントを送らない
-      _ = render_hook(view, "clear_editor_diagnostics", %{})
+      # 先の応答が届かなかった場合でも、次のクリア要求に対応する応答を識別できる。
+      _ = render_hook(view, "clear_editor_diagnostics", %{"clear_seq" => 41})
+      assert_push_event(view, "prolog:diagnostics_cleared", %{clear_seq: 41})
       refute_push_event(view, "prolog:diagnostics", %{})
 
       # 診断が入った状態を擬似的に設定し、clear_editor_diagnostics でクリアされることを確認する
@@ -3594,8 +3623,9 @@ defmodule MosaIdeWeb.EditorLiveTest do
         put_in(state.socket.assigns[:diagnostics], [diagnostic])
       end)
 
-      _ = render_hook(view, "clear_editor_diagnostics", %{})
+      _ = render_hook(view, "clear_editor_diagnostics", %{"clear_seq" => 42})
       assert_push_event(view, "prolog:diagnostics", %{markers: []})
+      assert_push_event(view, "prolog:diagnostics_cleared", %{clear_seq: 42})
       refute has_element?(view, "#editor-diagnostics-bar")
     end
 

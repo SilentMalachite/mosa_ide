@@ -6,6 +6,11 @@ defmodule MosaIde.PrologLexer do
   本モジュールはアプリケーション内部利用専用であり、外部向けの公開 API ではありません。
   """
 
+  @doc "mosa がレイアウト空白とみなす Unicode White_Space の判定用ガード。"
+  defguard is_layout_char(c)
+           when c in 9..13 or c in 0x2000..0x200A or
+                  c in [0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+
   @doc """
   コードポイントが Prolog 識別子（英数字・`_`・日本語等の非 ASCII 識別子文字）に
   含まれるかを判定します。
@@ -20,8 +25,7 @@ defmodule MosaIde.PrologLexer do
   end
 
   def ident_char?(c)
-      when c >= 0x80 and c not in [0x00A0, 0x3000, 0xFEFF] and
-             c not in 0x2000..0x200B and c not in 0x2028..0x2029 and
+      when c >= 0x80 and not is_layout_char(c) and c not in [0x200B, 0xFEFF] and
              c not in 0x3001..0x303F and c not in 0xFF01..0xFF0F and
              c not in 0xFF1A..0xFF20 and c not in 0xFF3B..0xFF40 and
              c not in 0xFF5B..0xFF65 do
@@ -42,12 +46,10 @@ defmodule MosaIde.PrologLexer do
   def graphic_char?(_c), do: false
 
   @doc """
-  コードポイントが ISO Prolog のレイアウト空白（半角空白・タブ・改行）または
-  全角空白（`U+3000`）であるかを判定します。
+  コードポイントが mosa のレイアウト空白であるかを判定します。
   """
   @spec layout_char?(non_neg_integer()) :: boolean()
-  def layout_char?(c) when c in [?\s, ?\t, ?\n, ?\r, 0x3000], do: true
-  def layout_char?(_c), do: false
+  def layout_char?(c), do: is_layout_char(c)
 
   @doc """
   ピリオド（`.`）の直後が文末ピリオド（full-stop）の条件を満たすかを判定します。
@@ -59,7 +61,7 @@ defmodule MosaIde.PrologLexer do
   def follows_full_stop?(""), do: true
 
   def follows_full_stop?(<<c::utf8, _rest::binary>>)
-      when c in [?\s, ?\t, ?\n, ?\r, 0x3000],
+      when is_layout_char(c),
       do: true
 
   def follows_full_stop?("%" <> _rest), do: true
@@ -89,7 +91,7 @@ defmodule MosaIde.PrologLexer do
   先頭から 1 トークン分消費します。
 
   一致した場合は `{:ok, literal, rest}`、一致しない場合は `:nomatch` を返します。
-  生の改行（CR / LF）が続く `0'` または `0'\\` は文字コード記法として受理しません。
+  生の改行（CR / LF）または入力終端が続く `0'` や `0'\\` は文字コード記法として受理しません。
   """
   @spec consume_char_code_literal(binary()) :: {:ok, binary(), binary()} | :nomatch
   def consume_char_code_literal(<<"0'''", rest::binary>>) do
@@ -115,7 +117,7 @@ defmodule MosaIde.PrologLexer do
     end
   end
 
-  def consume_char_code_literal(<<"0'", c::utf8, rest::binary>>) when c not in [?\n, ?\r] do
+  def consume_char_code_literal(<<"0'", c::utf8, rest::binary>>) when c not in [?\n, ?\r, ?\\] do
     {:ok, <<"0'", c::utf8>>, rest}
   end
 

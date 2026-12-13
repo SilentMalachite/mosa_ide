@@ -57,7 +57,7 @@ defmodule MosaIde.PrologLexerTest do
       assert {:ok, "0'a", "."} == PrologLexer.consume_char_code_literal("0'a.")
       assert {:ok, "0'%", "."} == PrologLexer.consume_char_code_literal("0'%.")
       assert {:ok, "0'あ", "."} == PrologLexer.consume_char_code_literal("0'あ.")
-      assert {:ok, "0'\\", ""} == PrologLexer.consume_char_code_literal("0'\\")
+      assert :nomatch == PrologLexer.consume_char_code_literal("0'\\")
 
       # 不正 UTF-8 バイトを含む 0'\ 形式もクラッシュせず 1 バイト消費する
       assert {:ok, <<"0'\\", 0xFF>>, "x"} ==

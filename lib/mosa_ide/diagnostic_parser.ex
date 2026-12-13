@@ -28,6 +28,8 @@ defmodule MosaIde.DiagnosticParser do
   @warning_prefix_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:warning|警告|注意)(?:\b|\s*[:：\-])/iu
   # ファイル名を伴わない `line N` / `N行目` を対象ファイルの行とみなすのは、構文エラー表記で始まる行に限定する
   @implicit_syntax_error_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:(?:error|エラー)\s*[:：]\s*)?(?:syntax\s+error|構文エラー)/iu
+  # ファイル名の後には失敗したゴールも出力される。位置表記または診断種別で始まる場合だけ行番号を探す。
+  @detail_diagnostic_prefix_regex ~r/^(?:(?:mosa|mosatest|mosac)\s*[:：]\s*)?(?:(?:error|warning|エラー|警告|注意)\s*[:：\-]|line\s+\d+\b|\d+\s*行目(?=[\s、,：:]|$))/iu
 
   @type source :: :consult | :debug | :test | :build
   @type severity :: :error | :warning
@@ -257,8 +259,16 @@ defmodule MosaIde.DiagnosticParser do
       clean_detail = detail |> ProcessHelper.normalize_newlines() |> strip_ansi() |> String.trim()
 
       case parse_detail_location(clean_detail, source, config) do
-        {:ok, diag} -> [diag]
-        :nomatch -> parse_fallback_line_pattern(clean_detail, source, config)
+        {:ok, diag} ->
+          [diag]
+
+        :nomatch ->
+          if Regex.match?(@implicit_syntax_error_regex, clean_detail) or
+               Regex.match?(@detail_diagnostic_prefix_regex, clean_detail) do
+            parse_fallback_line_pattern(clean_detail, source, config)
+          else
+            []
+          end
       end
     else
       []

@@ -32,6 +32,7 @@
 - **主な作業**
   - [x] `Port.open/2` で `mosa` を常駐起動する `GenServer` を実装する
   - [x] クエリ文字列を送信し、出力（変数束縛やエラーメッセージ）を受け取る関数を実装する
+  - [x] 通常セッションで `debug/0`・`trace/0` によりプロンプトが変わっても、クエリと読み込みの完了を判定する
   - [x] タイムアウト時や無限ループ時に `Port.close/1` で強制終了・再起動できる仕組みを実装する
   - [x] 基本クエリ（例: `X = hello.`）、日本語アトム（UTF-8）、異常終了時の復旧を検証する単体テストを作成する
 - **完了条件**
@@ -65,6 +66,8 @@
   3. `config/runtime.exs` / `README.md`（レビュー対応: ローカル専用明記と `prod` のループバック限定バインド）
 - **主な作業**
   - [x] 「実行」ボタンからエディタ内のコードを `mosa` に読み込み（`consult` 相当）、クエリを実行するイベントを実装する
+  - [x] Unicode 空白で区切られた複数ゴールや、バックスラッシュで途切れた文字コード記法を送信前に拒否する。
+  - [x] 通常実行とデバッグ開始時にクエリを事前検証し、不正入力では読み込み処理を行わず、デバッグの停止位置と操作を維持する。
   - [x] 実行結果を LiveView の出力パネルへリアルタイムに表示する
   - [x] 「停止 / リセット」ボタンで `MosaIde.Session` を安全に再起動できるようにする
   - [x] エディタからの実行〜結果表示までの一連の結合テストを追加する
@@ -79,11 +82,16 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
 - [x] **テストランナー連携**: `mosatest` をバックグラウンド実行し、テスト結果を一覧表示するパネルを追加する
   - Step 5-1a: `lib/mosa_ide/mosa_bin.ex` / `test/mosa_ide/mosa_bin_test.exs`（`mosatest` / `mosac` バイナリ解決拡張）
   - Step 5-1b: `lib/mosa_ide/test_runner.ex` / `test/mosa_ide/test_runner_test.exs`（`mosatest` 非同期隔離実行・出力パース・強制停止制御）
+    - [x] テスト・ビルド共通の出力収集処理で、出力が途切れない場合や終了通知が受信済みの場合も実行期限を守る。
   - Step 5-1c: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（テスト実行 UI・結果一覧パネル統合と結合テスト）
   - レビュー対応: `lib/mosa_ide/process_helper.ex` / `test/mosa_ide/process_helper_test.exs`（共通 Port 制御・乱数 `0o700` 一時ディレクトリ・検証ヘルパー抽出）、`MosaBinTest` タグ分離、`EditorLive` スクロール／実行中ガード／セッション起動エラー文言改善、コミュニティ・セキュリティ文書整合
 - [x] **デバッガの可視化**: `mosa` のデバッガ出力（`Call`, `Exit`, `Redo`, `Fail`）をパースし、ステップ実行ボタンとトレース履歴を UI 化する
   - Step 5-2a: `lib/mosa_ide/trace_parser.ex` / `test/mosa_ide/trace_parser_test.exs`（日英両ロケール対応のデバッガポート・ゴールスタック・プロンプト・選択点パーサー）
+    - [x] 変数に束縛された引用アトム内の `Call:` などをトレース行と区別して、次の解を取得できるようにする。
   - Step 5-2b: `lib/mosa_ide/debug_session.ex` / `test/mosa_ide/debug_session_test.exs`（`mosa` 対話デバッグセッション制御・ステップ実行・選択点待機・異常時復旧）
+    - [x] 大量出力時は最終行で停止・完了を判定し、受信時と結果返却時に操作期限を確認する。
+    - [x] デバッガの出力上限を送信エコーと REPL プロンプトを除く本文に適用し、開始時は読み込み出力とトレース出力を合算する。
+    - [x] 読み込み・トレース中のプロンプト文字列だけで処理を完了せず、直前の応答も照合してタイムアウト監視を継続する。
   - Step 5-2c: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（デバッガタブ・ステップ実行操作バー・トレース履歴・ゴールスタック・選択点 UI 統合と結合テスト）
   - レビュー対応: `TraceParser` / `QueryNormalizer` の選択点自由変数照合・ISO 16進／8進エスケープ対応、`DebugSession` のマルチバイト UTF-8 エコー境界保護・選択点再同期、`ProcessHelper` への共通処理集約（`Session` / `DebugSession` / `TraceParser` / `TestRunner`）、`EditorLive` のリープ（`l`）・クリア抑止・自動スクロール・停止中エラー状態整合・確定ピリオド結合、`README` / `SECURITY.md` 整合
 - [x] **ビルド連携**: `mosac` を呼び出してネイティブ実行ファイルを出力する機能を追加する
@@ -95,6 +103,9 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
 - [x] **入力補完**: `mosa-prolog` の組み込み述語および標準ライブラリ定義をエディタの補完辞書に登録する
   - Step 5-4a: `lib/mosa_ide/completion_catalog.ex` / `test/mosa_ide/completion_catalog_test.exs`（ISO 組み込み述語・制御構文・ディレクティブ・算術関数・主要標準ライブラリの静的カタログ・スニペット生成・マージ・JSON シリアライズ）
   - Step 5-4b: `lib/mosa_ide/completion_loader.ex` / `test/mosa_ide/completion_loader_test.exs`（`MOSA_LIB`／`mosa` 隣接 `lib/` からの `:- module/2` 安全抽出・日本語述語対応・境界保護・フィンガープリント付き `:persistent_term` キャッシュ・未配置フォールバック）
+    - [x] DCG の追加引数を含むアリティを上限 1,024 で検証し、引用が必要な述語名をシグネチャと補完候補へ正しく反映する。
+    - [x] 相対パスの `MOSA_LIB` を子プロセスの起動前に解決し、補完・通常実行・デバッグ・テスト・ビルドで同じライブラリを参照する。
+    - [x] ファイルサイズと更新日時が変わらない上書きでも、公開述語の変更を補完辞書と `ETag` に反映する。
   - Step 5-4c: `lib/mosa_ide_web/controllers/completion_controller.ex` / `lib/mosa_ide_web/router.ex` / `test/mosa_ide_web/controllers/completion_controller_test.exs`（`GET /editor/completions` JSON エンドポイント・`ETag`/`304 Not Modified`・セキュリティヘッダ・異常時静的フォールバック）
   - Step 5-4d: `assets/js/prolog_completion.js` / `assets/js/app.js`（Monaco `"mosa-prolog"` 言語登録・文脈認識補完・日本語置換範囲・二重括弧回避・バッファ内ユーザー定義述語抽出・1回取得キャッシュ・多重登録防止）
   - Step 5-4e: `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs` / `ROADMAP.md`（補完用 `data-*` 属性と `editor_opts/0` 統合・結合テスト追加・ロードマップ完了更新）
@@ -107,12 +118,16 @@ MVP（Step 4）が安定稼働した後に、必要に応じて順次取り組�
 
 - [x] **品質基盤の整備（CI 導入 ＆ EditorLive 分割）**
   - [x] Step 6-1a: `.github/workflows/ci.yml` / `README.md` / `README.ja.md`（最小権限 GitHub Actions CI ワークフロー導入と検証手順同期）
+    - [x] 監視ツリーのテストで、`mosa` が見つからない場合は実バイナリを必要とする2件だけを除外する。
   - [x] Step 6-1b: `lib/mosa_ide_web/live/editor_components.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `ROADMAP.md`（ヘッダ・出力・テスト・デバッガ各パネルの Function Component 分離）
   - [x] Step 6-1c: `lib/mosa_ide_web/live/editor_components.ex` / `lib/mosa_ide_web/live/editor_live.ex` / `test/mosa_ide_web/live/editor_live_test.exs`（ビルドパネル・共通ヘルパー分離と不変条件テスト補強）
 - [x] **Monaco 言語機能の第 2 弾（ホバー・定義ジャンプ・診断マーカー）**
   - [x] Step 6-2a: `assets/js/prolog_language_features.js` / `assets/js/prolog_completion.js` / `test/js/prolog_language_features_test.mjs`（辞書キャッシュ・`WeakMap` 共有による `HoverProvider`・`DefinitionProvider`・多重登録防止と JS 単体テスト）
+    - [x] 閉じ括弧が欠けた場合の走査を文末で止め、空白やコメントを挟んだモジュール修飾でも外部の述語を同名のローカル定義と区別する。
   - [x] Step 6-2b: `lib/mosa_ide/diagnostic_parser.ex` / `test/mosa_ide/diagnostic_parser_test.exs`（`consult`・`mosatest`・`mosac` 出力からの `main.pl` 行・列・重要度パース）
+    - [x] テストで失敗したゴールやビルドの一般メッセージに含まれる `line 3` や `4行目` を診断位置と誤認しない。
   - [x] Step 6-2c: `lib/mosa_ide_web/live/editor_live.ex` / `assets/js/prolog_language_features.js` / `test/mosa_ide_web/live/editor_live_test.exs`（`prolog:diagnostics` / `prolog:reveal_line` による Monaco 波線マーカー・エラー行ジャンプ・編集／成功／リセット時自動クリア）
+    - [x] サンプルの応答待ちに旧本文で実行した診断を無効にし、クリアの送信失敗時は該当する要求の待機を解除する。
   - レビュー対応: CI の `--force` 警告検証とキャッシュキー強化、`EditorComponents.diagnostics_bar/1` 分離と警告配色、`EditorLive` 全タブのクリア・中断・エラー時診断消去、`prolog_language_features.js` / `prolog_completion.js` の隣接演算子ホバー優先順位・UTF-16 サロゲートペア境界保護・日本語境界判定・非同期マウント前診断保持、`DiagnosticParser` / `ProcessHelper` のツール名・全角コロン・列範囲整合、JS／LiveView 回帰テストおよび `README` 同期
 - [x] **エディタ操作性 ＆ ファイル入出力の強化**
   - [x] Step 6-3a: `assets/js/editor_shortcuts.js` / `assets/js/app.js` / `test/js/editor_shortcuts_test.mjs`（`Cmd/Ctrl+Enter` 即時実行・IME 誤送信抑止・クエリ履歴 `↑`/`↓` の `sessionStorage` 保持）

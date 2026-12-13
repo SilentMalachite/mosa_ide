@@ -13,6 +13,8 @@ defmodule MosaIde.Session do
   クエリ本体とセンチネルコマンドを同一の標準入力パイプへ連続送信する非対話実行方式のため、
   `read/1` や `get_char/1` 等の標準入力待機述語による対話入力には対応していません。
   これらの述語が入力待ちで待機し続ける場合は、クエリタイムアウトにより強制停止および自動再起動で復帰します。
+  `debug/0` や `trace/0` によるプロンプトの変化には対応しますが、停止点での対話操作には
+  `MosaIde.DebugSession` を使用してください。
 
   ## ライフサイクル・作業ディレクトリ・VM 強制終了時の制約
   LiveView ごとに動的に起動・終了される前提のため、`restart: :temporary` を既定としています。
@@ -36,6 +38,7 @@ defmodule MosaIde.Session do
   @default_heap_max_mib 256
   @default_lang "ja_JP.UTF-8"
   @consult_filename "main.pl"
+  @repl_prompts ["?- ", "[debug] ?- ", "[trace] ?- "]
 
   @type command_kind :: :query | :consult
 
@@ -473,7 +476,10 @@ defmodule MosaIde.Session do
 
     next_seq = state.seq + 1
     marker = "__MOSA_IDE_SENTINEL_#{next_seq}__"
-    marker_cmd = "write(user_output, '#{marker}'), nl(user_output), flush_output(user_output)."
+
+    # 内部コマンドのみ system: でトレース対象外にする。op/3 による : の変更に備えて関数記法を使う。
+    marker_cmd =
+      "':'(system, (write(user_output, '#{marker}'), nl(user_output), flush_output(user_output)))."
 
     # 複数解で選択点待ちになっても `\n` で打ち切ってからセンチネルを実行させる
     payload = "#{command}\n\n#{marker_cmd}\n"
@@ -514,15 +520,22 @@ defmodule MosaIde.Session do
     ProcessHelper.open_mosa_port(state, deadline)
   end
 
-  # センチネル出力とそれに続く "true.\n?- " までの完全なサフィックスを照合する
+  # センチネルの前後で同じプロンプトを要求し、クエリの出力に含まれる文字列と区別する。
   defp match_sentinel_completion(buffer, current) do
-    marker_tail = "#{current.marker_cmd}\n#{current.marker}\ntrue.\n?- "
+    case Enum.find(@repl_prompts, &ProcessHelper.binary_ends_with?(buffer, "\n" <> &1)) do
+      nil -> :incomplete
+      prompt -> match_sentinel_completion(buffer, current, prompt)
+    end
+  end
+
+  defp match_sentinel_completion(buffer, current, prompt) do
+    marker_tail = "#{current.marker_cmd}\n#{current.marker}\ntrue.\n#{prompt}"
 
     candidates = [
-      {"\n?- \n" <> marker_tail, :normal},
-      {"\n?- " <> marker_tail, :choice},
-      {"?- \n" <> marker_tail, :normal},
-      {"?- " <> marker_tail, :choice}
+      {"\n#{prompt}\n" <> marker_tail, :normal},
+      {"\n" <> prompt <> marker_tail, :choice},
+      {prompt <> "\n" <> marker_tail, :normal},
+      {prompt <> marker_tail, :choice}
     ]
 
     case Enum.find(candidates, fn {suffix, _kind} ->

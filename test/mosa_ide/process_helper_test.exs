@@ -165,6 +165,24 @@ defmodule MosaIde.ProcessHelperTest do
   end
 
   describe "Port 制御ヘルパー" do
+    test "期限切れなら受信済みの出力・正常終了通知があっても成功扱いしない" do
+      assert {:ok, port} =
+               ProcessHelper.safe_open_port("/bin/sh", [
+                 :binary,
+                 :exit_status,
+                 args: ["-c", "printf ok"]
+               ])
+
+      # 先に終了を待って出力と終了通知を両方メールボックスに残す。
+      ref = Port.monitor(port)
+      assert_receive {:DOWN, ^ref, :port, ^port, _}, 2_000
+      watcher = %{caller_ref: make_ref(), owner_ref: nil}
+      deadline = System.monotonic_time(:millisecond) - 1
+
+      assert {:error, :timeout} =
+               ProcessHelper.collect_port_output(port, nil, deadline, 1024, watcher)
+    end
+
     test "safe_open_port/2 が起動失敗や不正引数を {:error, {:spawn_failed, _}} へ正規化する" do
       assert {:error, {:spawn_failed, :enoent}} =
                ProcessHelper.safe_open_port("/nonexistent/mosa_helper_bin", [:binary])

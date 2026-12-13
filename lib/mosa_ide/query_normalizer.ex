@@ -17,7 +17,7 @@ defmodule MosaIde.QueryNormalizer do
   - 末尾の文末ピリオド（`.`）の有無判定と自動補完（末尾が graphic 記号トークンの場合は `" ."` を補完）
   """
 
-  alias MosaIde.PrologLexer
+  require MosaIde.PrologLexer, as: PrologLexer
 
   @type error_reason ::
           :invalid_utf8
@@ -40,7 +40,7 @@ defmodule MosaIde.QueryNormalizer do
 
   @typep acc :: %{
            lines: [String.t()],
-           line: iodata(),
+           line: [String.t()],
            line_has_content?: boolean(),
            last_token: token_kind(),
            last_token_graphic?: boolean(),
@@ -132,7 +132,7 @@ defmodule MosaIde.QueryNormalizer do
     scan(rest, :normal, flush_line(acc))
   end
 
-  defp scan(<<ws::utf8, rest::binary>>, :normal, acc) when ws in [?\s, ?\t, 0x3000] do
+  defp scan(<<ws::utf8, rest::binary>>, :normal, acc) when PrologLexer.is_layout_char(ws) do
     next_acc = %{
       acc
       | line: [<<ws::utf8>> | acc.line],
@@ -363,11 +363,13 @@ defmodule MosaIde.QueryNormalizer do
 
   # 有効内容を含む行のみ確定し、空行やコメント単独行は除外する
   defp flush_line(%{line_has_content?: true} = acc) do
+    # 逆順の断片を連結する前に空白だけの断片を除く。文字コード記法「0' 」は一つの断片として残る。
     line_text =
       acc.line
+      |> Enum.drop_while(&(String.trim(&1) == ""))
       |> Enum.reverse()
       |> IO.iodata_to_binary()
-      |> String.trim_trailing()
+      |> String.trim_leading()
 
     %{
       acc
@@ -395,12 +397,7 @@ defmodule MosaIde.QueryNormalizer do
   defp build_result(%{lines: lines, last_token: last_token, last_token_graphic?: graphic?}) do
     # REPL の行単位構文エラー時に 2 行目以降が独立クエリとして実行されないよう、
     # クォート外の改行を Prolog 上で等価な空白 1 文字で連結して単一行へ正規化する
-    cleaned =
-      lines
-      |> Enum.reverse()
-      |> Enum.map(&String.trim_leading/1)
-      |> Enum.join(" ")
-      |> String.trim()
+    cleaned = lines |> Enum.reverse() |> Enum.join(" ")
 
     case {last_token, graphic?} do
       {:period, _} -> {:ok, cleaned}

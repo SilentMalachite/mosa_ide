@@ -1,6 +1,8 @@
 // エディタ・クエリ入力欄のショートカット実行（Cmd/Ctrl+Enter）、
 // 日本語 IME 変換中の誤送信抑止、およびクエリ履歴（↑/↓・sessionStorage 保持）を提供する。
 
+import { isInsideCommentOrQuote } from "./prolog_completion.js"
+
 export const DEFAULT_QUERY_HISTORY_STORAGE_KEY = "mosa_ide:query_history"
 export const DEFAULT_MAX_HISTORY_ENTRIES = 50
 export const DEFAULT_MAX_QUERY_LENGTH = 4096
@@ -165,6 +167,24 @@ export function getHistoryNavigationDirection(event, options = {}) {
   return null
 }
 
+function normalizeHistoryQuery(value, maxQueryLength) {
+  if (typeof value !== "string") return null
+  const query = value.trimStart()
+  const trimmed = query.trimEnd()
+  if (!trimmed || trimmed.length > maxQueryLength) return null
+  if (!trimmed.endsWith("0'") || query === trimmed) return trimmed
+
+  // 先頭の空白を戻すと未閉じの引用符が解消する場合だけ、0' の文字として残す。
+  // 引用済みの '0' やコメント内の 0' の後ろは通常の末尾空白として扱う。
+  const space = query[trimmed.length]
+  if (space === "\n" || space === "\r") return trimmed
+  const candidate = trimmed + space
+  if (isInsideCommentOrQuote(trimmed) && !isInsideCommentOrQuote(candidate)) {
+    return candidate.length <= maxQueryLength ? candidate : null
+  }
+  return trimmed
+}
+
 /**
  * 保存済み履歴配列をサニタイズし、連続重複排除と最大件数上限を適用する。
  */
@@ -182,9 +202,8 @@ export function sanitizeHistoryEntries(rawEntries, options = {}) {
 
   const result = []
   for (const item of rawEntries) {
-    if (typeof item !== "string") continue
-    const normalized = item.trim()
-    if (!normalized || normalized.length > maxQueryLength) continue
+    const normalized = normalizeHistoryQuery(item, maxQueryLength)
+    if (!normalized) continue
     if (result.length > 0 && result[result.length - 1] === normalized) continue
     result.push(normalized)
   }
@@ -200,8 +219,6 @@ export function sanitizeHistoryEntries(rawEntries, options = {}) {
  */
 export function appendQueryHistoryEntry(entries, rawQuery, options = {}) {
   const base = Array.isArray(entries) ? [...entries] : []
-  if (typeof rawQuery !== "string") return base
-
   const maxEntries =
     typeof options.maxEntries === "number" && options.maxEntries > 0
       ? Math.floor(options.maxEntries)
@@ -211,8 +228,8 @@ export function appendQueryHistoryEntry(entries, rawQuery, options = {}) {
       ? Math.floor(options.maxQueryLength)
       : DEFAULT_MAX_QUERY_LENGTH
 
-  const normalized = rawQuery.trim()
-  if (!normalized || normalized.length > maxQueryLength) return base
+  const normalized = normalizeHistoryQuery(rawQuery, maxQueryLength)
+  if (!normalized) return base
   if (base.length > 0 && base[base.length - 1] === normalized) return base
 
   base.push(normalized)

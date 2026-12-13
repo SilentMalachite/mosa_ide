@@ -324,6 +324,19 @@ defmodule MosaIde.DebugSessionTest do
       assert next_run.status == :paused
     end
 
+    test "ポート表記を含むアトムに束縛されても選択点で停止し次の解を取得できる" do
+      session = start_supervised!(DebugSession)
+      code = "c(' Call: (1) foo'). c(other)."
+
+      assert {:ok, %{status: :paused}} = DebugSession.start_trace(session, code, "c(X).")
+
+      assert {:ok, %{status: :awaiting_choice, entries: [], output: "X = ' Call: (1) foo'"}} =
+               DebugSession.step(session, :nodebug, timeout: 1_000)
+
+      assert {:ok, %{status: :completed, output: "X = other."}} =
+               DebugSession.step(session, :next_solution)
+    end
+
     test "改行なし write/1 前置・graphic 記号末尾（.. / +.）・非 ASCII 変数名の選択点待機を正しく処理できる" do
       code = """
       a.
@@ -417,9 +430,10 @@ defmodule MosaIde.DebugSessionTest do
       assert res.status == :paused
     end
 
-    test "マルチバイト UTF-8 クエリのエコーが文字途中でチャンク分割されても誤混入せず処理できる" do
+    test "UTF-8 エコーと完了プロンプトがチャンク境界で分割されても正しく処理できる" do
       tmp_dir = create_tmp_dir!()
       split_mosa = Path.join(tmp_dir, "split_utf8_mosa")
+      output = String.duplicate("a", 27) <> "true."
 
       # "trace, (親).\n"（14バイト）のうち "親"（\350\246\252）の途中までを先行出力し、
       # UTF-8 サニタイズによるバイト膨張が起きてもエコー除去が壊れないことを検証する
@@ -437,14 +451,19 @@ defmodule MosaIde.DebugSessionTest do
       sleep 0.05
       printf '\\252).\\n \\345\\221\\274\\345\\207\\272: (1) \\350\\246\\252 ? '
       read -r _cmd
-      printf 'c\\ntrue.\\n[trace] ?- '
+      printf 'c\\n#{output}\\n[trace] ?-'
+      sleep 0.05
+      printf ' '
       exec sleep 30
       """)
 
       File.chmod!(split_mosa, 0o755)
 
       session =
-        start_supervised!({DebugSession, mosa_bin: split_mosa}, id: :split_utf8_debug_session)
+        start_supervised!(
+          {DebugSession,
+           mosa_bin: split_mosa, choice_settle_ms: 10, max_output_bytes: byte_size(output)}
+        )
 
       assert {:ok, paused} = DebugSession.start_trace(session, "親.\n", "親.")
       assert paused.status == :paused
@@ -453,7 +472,7 @@ defmodule MosaIde.DebugSessionTest do
 
       assert {:ok, done} = DebugSession.step(session, :creep)
       assert done.status == :completed
-      assert done.output == "true."
+      assert done.output == output
     end
   end
 
@@ -565,6 +584,154 @@ defmodule MosaIde.DebugSessionTest do
   end
 
   describe "タイムアウト・出力上限・異常終了・リセット・ライフサイクル保護" do
+    test "読み込み中やステップ実行中のプロンプト風の出力を最後まで保持する" do
+      session = start_supervised!(DebugSession)
+
+      code = """
+      count(0) :- !.
+      count(N) :- M is N - 1, count(M).
+      :- write('[debug] ?- '), flush_output, count(10000), write(loaded).
+      run :- write('hello.'), nl, write('?- '), flush_output, count(10000), write(done).
+      """
+
+      assert {:ok, %{status: :paused, output: "[debug] ?- loaded"}} =
+               DebugSession.start_trace(session, code, "run.")
+
+      assert {:ok, %{status: :completed, output: "hello.\n?- donetrue."}} =
+               DebugSession.step(session, :nodebug)
+    end
+
+    test "プロンプト風の通常出力だけではタイマーを解除しない" do
+      session = start_supervised!(DebugSession)
+      os_pid = DebugSession.os_pid(session)
+      query = "notrace, write('[trace] ?- '), flush_output, repeat, fail."
+
+      assert {:error, :timeout} = DebugSession.start_trace(session, "", query, timeout: 300)
+      assert DebugSession.phase(session) == :idle
+      assert DebugSession.os_pid(session) != os_pid
+    end
+
+    test "終止符のない日英の例外・ヒープ上限の応答も完了として扱う" do
+      for lang <- ["ja_JP.UTF-8", "C"] do
+        session = start_supervised!({DebugSession, lang: lang, heap_max_mib: 1}, id: lang)
+
+        assert {:ok, %{status: :completed, output: warning}} =
+                 DebugSession.start_trace(session, "", "notrace, write(prefix), throw(oops).")
+
+        assert String.starts_with?(warning, "prefix")
+        assert String.ends_with?(warning, "oops")
+
+        assert {:ok, %{status: :completed, output: limit}} =
+                 DebugSession.start_trace(session, "", "notrace, length(_, 1000000).")
+
+        assert limit =~ "1 MiB"
+      end
+    end
+
+    test "送信エコーとプロンプトを除き、UTF-8 本文は上限ちょうどまで許可する" do
+      session = start_supervised!({DebugSession, max_output_bytes: 32})
+      text = String.duplicate("あ", 9)
+      expected = text <> "true."
+      assert byte_size(expected) == 32
+
+      assert {:ok, %{status: :completed, output: ^expected}} =
+               DebugSession.start_trace(session, "", "notrace, write('#{text}').")
+
+      assert {:error, :output_overflow} =
+               DebugSession.start_trace(session, "", "notrace, write('#{text}x').")
+
+      assert DebugSession.phase(session) == :idle
+      assert {:ok, %{output: "true."}} = DebugSession.start_trace(session, "", "true.")
+    end
+
+    test "読み込み出力とトレース開始時の本文を区切り改行込みで合算する" do
+      session = start_supervised!({DebugSession, max_output_bytes: 32})
+      text = String.duplicate("a", 25)
+      code = ":- write('#{text}'), nl."
+      expected = text <> "\nxtrue."
+
+      assert {:ok, %{output: ^expected}} =
+               DebugSession.start_trace(session, code, "notrace, write(x).")
+
+      assert {:error, :output_overflow} =
+               DebugSession.start_trace(session, code, "notrace, write(xx).")
+    end
+
+    test "停止中のトレース行と選択点待機の本文にも出力上限を適用する" do
+      session = start_supervised!({DebugSession, max_output_bytes: 32})
+      text = String.duplicate("a", 28)
+
+      assert {:error, :output_overflow} =
+               DebugSession.start_trace(session, "", "p(#{text}).")
+
+      assert {:ok, %{status: :paused}} =
+               DebugSession.start_trace(session, "run. run.", "run, write('#{text}').")
+
+      assert {:ok, %{status: :awaiting_choice, output: output}} =
+               DebugSession.step(session, :nodebug)
+
+      assert output == text <> "true"
+
+      assert {:ok, %{status: :paused}} =
+               DebugSession.start_trace(session, "run. run.", "run, write('#{text}x').")
+
+      os_pid = DebugSession.os_pid(session)
+      assert {:error, :output_overflow} = DebugSession.step(session, :nodebug)
+      assert DebugSession.phase(session) == :idle
+      assert DebugSession.os_pid(session) != os_pid
+    end
+
+    test "上限を1バイト超える出力後に処理が続いてもタイムアウトを待たずに停止する" do
+      session = start_supervised!({DebugSession, max_output_bytes: 32})
+      text = String.duplicate("a", 33)
+      query = "notrace, write('#{text}'), flush_output, repeat, fail."
+
+      assert {:error, :output_overflow} =
+               DebugSession.start_trace(session, "", query, timeout: 1_000)
+    end
+
+    test "大量の行を出力する :nodebug でも既定の5秒以内に全行を順番どおり返す" do
+      code = """
+      run(0) :- !.
+      run(N) :- write(N), write(' ? '), nl, N1 is N - 1, run(N1).
+      """
+
+      session = start_supervised!(DebugSession)
+      assert {:ok, %{status: :paused}} = DebugSession.start_trace(session, code, "run(15000).")
+
+      {elapsed_us, result} = :timer.tc(fn -> DebugSession.step(session, :nodebug) end)
+      assert {:ok, %{status: :completed, output_lines: lines}} = result
+      assert elapsed_us < 5_000_000
+      # 停止記号と同じ末尾を持つ通常出力も欠落・重複なく保持する。
+      assert lines == Enum.map(15_000..1//-1, &"#{&1} ? ") ++ ["true."]
+    end
+
+    test "タイマー通知より先に完了出力を処理しても期限切れならタイムアウトで復旧する" do
+      session = start_supervised!(DebugSession)
+      os_pid = DebugSession.os_pid(session)
+
+      task =
+        Task.async(fn ->
+          DebugSession.start_trace(session, "", "notrace, repeat, fail.", timeout: 10_000)
+        end)
+
+      assert wait_until(fn ->
+               match?(%{current: %{stage: :start_trace}}, :sys.get_state(session))
+             end)
+
+      # 大量出力がタイマー通知の前に並んだ状態を、実際の負荷や待ち時間に依存せず再現する。
+      state =
+        :sys.replace_state(session, fn state ->
+          put_in(state.current.deadline, System.monotonic_time(:millisecond) - 1)
+        end)
+
+      send(session, {state.port, {:data, "true.\n?- "}})
+      assert {:error, :timeout} = Task.await(task)
+      assert DebugSession.phase(session) == :idle
+      assert DebugSession.os_pid(session) != os_pid
+      assert {:ok, %{status: :completed}} = DebugSession.start_trace(session, "", "true.")
+    end
+
     test "無限ループタイムアウト・出力上限超過・halt(1) 終了から強制停止および自動再起動する" do
       session =
         start_supervised!({DebugSession, max_output_bytes: 1_024}, id: :recovery_debug_session)

@@ -26,6 +26,7 @@ defmodule MosaIde.SupervisionTreeTest do
   end
 
   describe "MosaIde.SessionSupervisor によるセッション管理" do
+    @tag :requires_mosa
     test "EditorLive が起動する Session は SessionSupervisor 配下で管理され、LiveView 終了時に自動停止する", %{
       conn: conn
     } do
@@ -42,6 +43,7 @@ defmodule MosaIde.SupervisionTreeTest do
       refute session_pid in supervised_session_pids()
     end
 
+    @tag :requires_mosa
     test "DebugSession も SessionSupervisor 配下で起動でき、オーナー終了時に再起動せず終了する" do
       parent = self()
 

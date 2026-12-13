@@ -9,14 +9,16 @@ defmodule MosaIde.DebugSession do
     `:aborted`）として管理します。
   - `start_trace/4` はまず `main.pl` へコードを書き出して `consult('main.pl').` を実行し、
     成功後に `trace, (<Goal>).` を送信してトレースを開始します。
+  - 完了はトップレベルの応答と直後のプロンプトの組で判定します。通常出力が応答と
+    プロンプトの両方を完全に再現した場合は、同一の出力ストリーム上では区別できません。
   - 前回のトレースで残った `[trace]` モード・スパイポイント・`assertz/1` 等の副作用を確実に
     遮断するため、2 回目以降の `start_trace/4` 実行時は内部的に `mosa` プロセスをクリーン再起動します。
 
   ## 選択点待機の判定（`choice_settle_ms`）
   複数解を持つゴールでは、`mosa` が `"X = 1"` や `"true"` をピリオド・改行なしで出力して
-  `;` または Enter の入力を待ち受けます。クエリから抽出した自由変数情報（`TraceParser.extract_query_variables/1`）と
-  あわせて `TraceParser.choice_prompt?/2` で候補を絞り込み、バッファの成長が `:choice_settle_ms`（既定 100ms）
-  静止したことをもって選択点待機（`:awaiting_choice`）へ確定遷移します。
+  `;` または Enter の入力を待ち受けます。改行なしの出力が `:choice_settle_ms`（既定 100ms）静止したら、
+  クエリから抽出した自由変数情報と出力を `TraceParser.choice_prompt?/2` で照合し、
+  一致した場合のみ選択点待機（`:awaiting_choice`）へ遷移します。
   万一 `:awaiting_choice` へ遷移した後に遅れて `mosa` から追加出力を受信した場合は、状態不整合を防ぐため
   プロセスを再起動して `:idle` へ復帰します。
 
@@ -39,6 +41,15 @@ defmodule MosaIde.DebugSession do
   @default_heap_max_mib 256
   @default_lang "ja_JP.UTF-8"
   @consult_filename "main.pl"
+  @repl_prompts ["?- ", "[debug] ?- ", "[trace] ?- "]
+  @repl_errors [
+    "構文エラー:",
+    "Syntax error:",
+    "警告: ゴールは例外を送出しました:",
+    "Warning: goal raised exception:",
+    "ヒープが上限",
+    "The heap reached its limit"
+  ]
 
   @paused_commands %{
     creep: "c",
@@ -89,6 +100,8 @@ defmodule MosaIde.DebugSession do
            consult_output: String.t(),
            deadline: integer(),
            buffer: binary(),
+           previous_line_start: non_neg_integer(),
+           line_start: non_neg_integer(),
            timer_ref: reference(),
            choice_timer_ref: reference() | nil
          }
@@ -145,6 +158,8 @@ defmodule MosaIde.DebugSession do
   - `:startup_timeout` - バージョン確認と初期プロンプト待機の合計タイムアウト（正の整数ミリ秒、既定 `3_000`）
   - `:choice_settle_ms` - 選択点出力が静止したと判定する待機時間（正の整数ミリ秒、既定 `100`）
   - `:max_output_bytes` - 1 ステップあたりの最大出力バイト数（正の整数、既定 `1_048_576`）
+    送信エコーと末尾の REPL プロンプトを除き、トレース行を含む本文に適用します。
+    トレース開始時は読み込み出力と区切り改行も含めます。
   - `:heap_max_mib` - `mosa --heap-max` に渡すヒープ上限 MiB（正の整数、既定 `256`）
   - `:work_dir` - `mosa` を実行する作業ディレクトリ（省略時は一時ディレクトリを自動作成し終了時に削除）
   """
@@ -479,44 +494,47 @@ defmodule MosaIde.DebugSession do
   end
 
   def handle_info({port, {:data, chunk}}, %{port: port, current: current} = state) do
-    cancel_choice_timer(current.choice_timer_ref)
-    current = %{current | choice_timer_ref: nil}
-    buffer = current.buffer <> chunk
+    # 連結前の受信バッファ保護。改行やプロンプト用の余裕は本文の上限には含めない。
     max_buffer_bytes = state.max_output_bytes + byte_size(current.echo) + 128
 
-    if byte_size(buffer) > max_buffer_bytes do
-      handle_output_overflow(current, state)
-    else
-      process_received_buffer(%{current | buffer: buffer}, state)
+    cond do
+      # 大量の Port メッセージが :op_timeout より先に並ぶことがある。
+      expired?(current) ->
+        fail_operation(current, state, :timeout)
+
+      byte_size(current.buffer) + byte_size(chunk) > max_buffer_bytes ->
+        fail_operation(current, state, :output_overflow)
+
+      true ->
+        cancel_choice_timer(current.choice_timer_ref)
+        current = append_chunk(current, chunk)
+
+        cond do
+          prompt_or_pause?(current, state.query_vars) ->
+            process_received_buffer(current, state, current.stage)
+
+          pending_output_overflow?(current, state) ->
+            fail_operation(current, state, :output_overflow)
+
+          true ->
+            await_more_output(current, state)
+        end
     end
   end
 
-  def handle_info({:choice_settle, seq, expected_size}, %{current: %{seq: seq} = current} = state) do
-    if byte_size(current.buffer) == expected_size do
-      case strip_echo(current.buffer, current.echo, current.command) do
-        {:ok, body} ->
-          Process.cancel_timer(current.timer_ref)
-          parsed = TraceParser.parse_chunk(body)
-          output_lines = prepend_consult_output(parsed.output_lines, current.consult_output)
+  def handle_info({:choice_settle, seq, expected_size}, %{current: %{seq: seq} = current} = state)
+      when byte_size(current.buffer) == expected_size do
+    current = %{current | choice_timer_ref: nil}
 
-          result = %{
-            status: :awaiting_choice,
-            entries: parsed.entries,
-            current_entry: nil,
-            output: Enum.join(output_lines, "\n"),
-            output_lines: output_lines,
-            goal_stack: [],
-            prompt: nil
-          }
+    cond do
+      expired?(current) ->
+        fail_operation(current, state, :timeout)
 
-          GenServer.reply(current.from, {:ok, result})
-          {:noreply, %{state | current: nil, phase: :awaiting_choice}}
+      TraceParser.choice_prompt?(last_line(current), vars: state.query_vars) ->
+        process_received_buffer(current, state, :awaiting_choice)
 
-        :awaiting_echo ->
-          {:noreply, state}
-      end
-    else
-      {:noreply, state}
+      true ->
+        {:noreply, %{state | current: current}}
     end
   end
 
@@ -525,10 +543,7 @@ defmodule MosaIde.DebugSession do
   end
 
   def handle_info({:op_timeout, seq}, %{current: %{seq: seq} = current} = state) do
-    cancel_choice_timer(current.choice_timer_ref)
-    ProcessHelper.force_stop_port(state.port, state.os_pid)
-    GenServer.reply(current.from, {:error, :timeout})
-    restart_mosa_noreply(%{state | phase: :idle, dirty?: false, query_vars: nil})
+    fail_operation(current, state, :timeout)
   end
 
   def handle_info({:op_timeout, _stale_seq}, state) do
@@ -640,6 +655,8 @@ defmodule MosaIde.DebugSession do
               consult_output: "",
               deadline: deadline,
               buffer: "",
+              previous_line_start: 0,
+              line_start: 0,
               timer_ref: timer_ref,
               choice_timer_ref: nil
             }
@@ -680,6 +697,8 @@ defmodule MosaIde.DebugSession do
           consult_output: "",
           deadline: deadline,
           buffer: "",
+          previous_line_start: 0,
+          line_start: 0,
           timer_ref: timer_ref,
           choice_timer_ref: nil
         }
@@ -696,91 +715,193 @@ defmodule MosaIde.DebugSession do
     end
   end
 
-  defp process_received_buffer(current, state) do
-    case strip_echo(current.buffer, current.echo, current.command) do
+  # 新着分だけで末尾2行の開始位置を更新する。チャンクをまたいだ CRLF も1改行として扱う。
+  defp append_chunk(current, chunk) do
+    offset = byte_size(current.buffer)
+    buffer = current.buffer <> chunk
+    starts = {current.previous_line_start, current.line_start}
+
+    {previous, start} =
+      chunk
+      |> :binary.matches(["\r", "\n"])
+      |> Enum.reduce(starts, fn {pos, 1}, {prev, start} ->
+        index = offset + pos
+
+        if index > 0 and binary_part(buffer, index - 1, 2) == "\r\n" do
+          {prev, index + 1}
+        else
+          {start, index + 1}
+        end
+      end)
+
+    %{
+      current
+      | buffer: buffer,
+        previous_line_start: previous,
+        line_start: start,
+        choice_timer_ref: nil
+    }
+  end
+
+  defp last_line(%{buffer: buffer, line_start: start}) do
+    binary_part(buffer, start, byte_size(buffer) - start)
+  end
+
+  # プロンプトだけでは write/1 の出力と区別できない。確認コマンドを先送りすると
+  # デバッガの入力や選択点の確定に使われるため、直前行のトップレベル応答も照合する。
+  defp prompt_or_pause?(current, vars) do
+    case last_line(current) do
+      prompt when prompt in @repl_prompts ->
+        terminal_response?(current, vars)
+
+      line ->
+        String.ends_with?(line, [" ? ", " ?"]) and
+          TraceParser.parse_chunk(line).leashed_entry != nil
+    end
+  end
+
+  # 直前行がコマンドのエコーだけの場合、まだ応答を受信していない。
+  defp terminal_response?(%{previous_line_start: 0}, _vars), do: false
+
+  defp terminal_response?(current, vars) do
+    start = current.previous_line_start
+
+    line =
+      current.buffer
+      |> binary_part(start, current.line_start - start - 1)
+      |> String.replace_suffix("\r", "")
+
+    # 改行なしの標準出力と応答が同一行になることがある。
+    String.ends_with?(line, ["true.", "false."]) or
+      (current.command == :accept_solution and line in [".", " ."]) or
+      current.command == :abort or
+      (current.stage != :consult and binding_response?(line, vars)) or
+      String.contains?(line, @repl_errors)
+  end
+
+  defp binding_response?(line, [first | _]) do
+    String.ends_with?(line, ".") and String.contains?(line, first <> " = ")
+  end
+
+  defp binding_response?(_line, _vars), do: false
+
+  defp await_more_output(current, state) do
+    if current.stage != :consult and current.line_start < byte_size(current.buffer) do
+      ref =
+        Process.send_after(
+          self(),
+          {:choice_settle, current.seq, byte_size(current.buffer)},
+          state.choice_settle_ms
+        )
+
+      {:noreply, %{state | current: %{current | choice_timer_ref: ref}}}
+    else
+      {:noreply, %{state | current: current}}
+    end
+  end
+
+  defp remaining_output_bytes(%{consult_output: ""}, state), do: state.max_output_bytes
+
+  defp remaining_output_bytes(current, state) do
+    state.max_output_bytes - byte_size(current.consult_output) - 1
+  end
+
+  # 上限付近だけ本文を取り出す。最終行が分割受信中のプロンプトなら、
+  # その直前の改行までは確定した出力に含めず、続きの到着を待つ。
+  defp pending_output_overflow?(current, state) do
+    remaining = remaining_output_bytes(current, state)
+
+    with true <- byte_size(current.buffer) > remaining + byte_size(current.echo) + 1,
+         {:ok, body} <- strip_echo(current),
+         true <- byte_size(body) > remaining do
+      tail = last_line(current)
+
+      tail in @repl_prompts or byte_size(body) - byte_size(tail) - 1 > remaining or
+        not Enum.any?(@repl_prompts, &String.starts_with?(&1, tail))
+    else
+      _ -> false
+    end
+  end
+
+  defp process_received_buffer(current, state, stage) do
+    case strip_echo(current) do
       :awaiting_echo ->
         {:noreply, %{state | current: current}}
 
-      {:ok, body} ->
-        parsed = TraceParser.parse_chunk(body)
-        handle_parsed_chunk(current.stage, current, body, parsed, state)
+      {:ok, raw_body} ->
+        body = ProcessHelper.sanitize_utf8(raw_body)
+        payload = extract_body_before_prompt(body)
+
+        if byte_size(payload) > remaining_output_bytes(current, state) do
+          fail_operation(current, state, :output_overflow)
+        else
+          handle_parsed_chunk(stage, current, payload, TraceParser.parse_chunk(body), state)
+        end
     end
+  end
+
+  defp handle_parsed_chunk(:awaiting_choice, current, _body, parsed, state) do
+    finish_step(current, state, :awaiting_choice, parsed)
   end
 
   defp handle_parsed_chunk(:consult, current, body, parsed, state) do
     cond do
       parsed.prompt != nil ->
         Process.cancel_timer(current.timer_ref)
-        consult_body = extract_body_before_prompt(body)
-        handle_consult_completion(current, consult_body, state)
+        handle_consult_completion(current, body, state)
 
       parsed.leashed_entry != nil ->
-        Process.cancel_timer(current.timer_ref)
-        ProcessHelper.force_stop_port(state.port, state.os_pid)
-
-        GenServer.reply(
-          current.from,
-          {:error, {:consult_failed, "読み込み中にデバッガが停止したため中断しました。ディレクティブ内の trace/0 等を取り除いてください。"}}
-        )
-
-        restart_mosa_noreply(%{state | phase: :idle, dirty?: false, query_vars: nil})
+        reason = {:consult_failed, "読み込み中にデバッガが停止したため中断しました。ディレクティブ内の trace/0 等を取り除いてください。"}
+        fail_operation(current, state, reason)
 
       true ->
         {:noreply, %{state | current: current}}
     end
   end
 
-  defp handle_parsed_chunk(stage, current, body, parsed, state)
+  defp handle_parsed_chunk(stage, current, _body, parsed, state)
        when stage in [:start_trace, :step] do
     cond do
       parsed.prompt != nil ->
-        Process.cancel_timer(current.timer_ref)
         status = if current.command == :abort, do: :aborted, else: :completed
-        output_lines = prepend_consult_output(parsed.output_lines, current.consult_output)
-
-        result = %{
-          status: status,
-          entries: parsed.entries,
-          current_entry: nil,
-          output: Enum.join(output_lines, "\n"),
-          output_lines: output_lines,
-          goal_stack: [],
-          prompt: parsed.prompt
-        }
-
-        GenServer.reply(current.from, {:ok, result})
-        {:noreply, %{state | current: nil, phase: status, query_vars: nil}}
+        finish_step(current, state, status, parsed)
 
       parsed.leashed_entry != nil ->
-        Process.cancel_timer(current.timer_ref)
-        {entries, goal_stack, raw_lines} = build_paused_details(current.command, parsed)
-        output_lines = prepend_consult_output(raw_lines, current.consult_output)
-
-        result = %{
-          status: :paused,
-          entries: entries,
-          current_entry: parsed.leashed_entry,
-          output: Enum.join(output_lines, "\n"),
-          output_lines: output_lines,
-          goal_stack: goal_stack,
-          prompt: nil
-        }
-
-        GenServer.reply(current.from, {:ok, result})
-        {:noreply, %{state | current: nil, phase: :paused}}
-
-      TraceParser.choice_prompt?(body, vars: state.query_vars) ->
-        choice_timer_ref =
-          Process.send_after(
-            self(),
-            {:choice_settle, current.seq, byte_size(current.buffer)},
-            state.choice_settle_ms
-          )
-
-        {:noreply, %{state | current: %{current | choice_timer_ref: choice_timer_ref}}}
+        finish_step(current, state, :paused, parsed)
 
       true ->
-        {:noreply, %{state | current: current}}
+        await_more_output(current, state)
+    end
+  end
+
+  defp finish_step(current, state, status, parsed) do
+    {entries, goal_stack, raw_lines} =
+      if status == :paused do
+        build_paused_details(current.command, parsed)
+      else
+        {parsed.entries, [], parsed.output_lines}
+      end
+
+    output_lines = prepend_consult_output(raw_lines, current.consult_output)
+
+    result = %{
+      status: status,
+      entries: entries,
+      current_entry: parsed.leashed_entry,
+      output: Enum.join(output_lines, "\n"),
+      output_lines: output_lines,
+      goal_stack: goal_stack,
+      prompt: parsed.prompt
+    }
+
+    # 最終チャンクの解析・整形中に期限を超過した場合も成功として返さない。
+    if expired?(current) do
+      fail_operation(current, state, :timeout)
+    else
+      cancel_op_timers(current)
+      GenServer.reply(current.from, {:ok, result})
+      query_vars = if status in [:paused, :awaiting_choice], do: state.query_vars
+      {:noreply, %{state | current: nil, phase: status, query_vars: query_vars}}
     end
   end
 
@@ -790,9 +911,7 @@ defmodule MosaIde.DebugSession do
         remaining_ms = current.deadline - System.monotonic_time(:millisecond)
 
         if remaining_ms <= 0 do
-          ProcessHelper.force_stop_port(state.port, state.os_pid)
-          GenServer.reply(current.from, {:error, :timeout})
-          restart_mosa_noreply(%{state | phase: :idle, dirty?: false, query_vars: nil})
+          fail_operation(current, state, :timeout)
         else
           start_trace_phase(current, consult_output, remaining_ms, state)
         end
@@ -821,6 +940,8 @@ defmodule MosaIde.DebugSession do
           consult_output: consult_output,
           deadline: current.deadline,
           buffer: "",
+          previous_line_start: 0,
+          line_start: 0,
           timer_ref: timer_ref,
           choice_timer_ref: nil
         }
@@ -869,7 +990,7 @@ defmodule MosaIde.DebugSession do
   # MOSA_TRANSCRIPT=1 が出力する送信行エコーを先頭から除去する（`;` は `\n\n` までエコーされる）
   # マルチバイト UTF-8 の途中でチャンク分割されてもバイト長が膨張しないよう、
   # 改行正規化のみの生バイナリでエコー照合を行い、本文切り出し後に UTF-8 サニタイズする
-  defp strip_echo(buffer, echo, command) do
+  defp strip_echo(%{buffer: buffer, echo: echo, command: command}) do
     norm_raw =
       buffer
       |> :binary.replace("\r\n", "\n", [:global])
@@ -883,17 +1004,13 @@ defmodule MosaIde.DebugSession do
         :awaiting_echo
 
       command == :next_solution and ProcessHelper.binary_starts_with?(norm_raw, ";\n\n") ->
-        {:ok,
-         norm_raw |> binary_part(3, byte_size(norm_raw) - 3) |> ProcessHelper.sanitize_utf8()}
+        {:ok, binary_part(norm_raw, 3, byte_size(norm_raw) - 3)}
 
       ProcessHelper.binary_starts_with?(norm_raw, expected) ->
-        {:ok,
-         norm_raw
-         |> binary_part(expected_len, byte_size(norm_raw) - expected_len)
-         |> ProcessHelper.sanitize_utf8()}
+        {:ok, binary_part(norm_raw, expected_len, byte_size(norm_raw) - expected_len)}
 
       true ->
-        {:ok, ProcessHelper.sanitize_utf8(norm_raw)}
+        {:ok, norm_raw}
     end
   end
 
@@ -905,10 +1022,12 @@ defmodule MosaIde.DebugSession do
     end
   end
 
-  defp handle_output_overflow(current, state) do
+  defp expired?(current), do: System.monotonic_time(:millisecond) >= current.deadline
+
+  defp fail_operation(current, state, reason) do
     cancel_op_timers(current)
     ProcessHelper.force_stop_port(state.port, state.os_pid)
-    GenServer.reply(current.from, {:error, :output_overflow})
+    GenServer.reply(current.from, {:error, reason})
     restart_mosa_noreply(%{state | phase: :idle, dirty?: false, query_vars: nil})
   end
 

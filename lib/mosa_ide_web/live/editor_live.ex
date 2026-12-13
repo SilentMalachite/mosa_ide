@@ -17,6 +17,7 @@ defmodule MosaIdeWeb.EditorLive do
     DebugSession,
     DiagnosticParser,
     ProcessHelper,
+    QueryNormalizer,
     Session,
     TestRunner
   }
@@ -291,6 +292,7 @@ defmodule MosaIdeWeb.EditorLive do
                   phx-submit="load_preset"
                   class="flex items-center gap-1.5"
                 >
+                  <input type="hidden" name="load_seq" value="" />
                   <label for="sample-preset-select" class="sr-only">
                     サンプルプリセット
                   </label>
@@ -548,6 +550,9 @@ defmodule MosaIdeWeb.EditorLive do
       <Layouts.flash_group flash={@flash} />
 
       <script :type={Phoenix.LiveView.ColocatedHook} name=".PrologEditorPersistence">
+        // 再マウント前の応答と区別するため、要求番号はフックを作り直しても引き継ぐ。
+        let clearSeq = 0
+
         // 再接続で Monaco Editor が再生成されても編集中のコードを失わないよう sessionStorage へ退避・復元する
         // 文字入力ごとにサーバーへ送信せず、実行時のみ隠しフィールドへ同期し、ローカル .pl 入出力とプリセット反映も担う
         export default {
@@ -555,34 +560,25 @@ defmodule MosaIdeWeb.EditorLive do
             this.storageKey = this.el.dataset.storageKey || "mosa_ide:editor:main.pl"
             this.maxCodeBytes = Number.parseInt(this.el.dataset.maxCodeBytes || "262144", 10) || 262144
             this.editor = null
-            this.pendingCode = null
-            this.fileReadSeq = 0
+            this.loadSeq = 0
             this.submittedSinceEdit = false
             this.saveTimer = null
             this.contentDisposable = null
 
-            this.getCurrentCode = () => {
-              if (this.editor) {
-                return this.editor.getValue()
-              }
-              if (this.pendingCode !== null) {
-                return this.pendingCode
-              }
-              try {
-                return window.sessionStorage.getItem(this.storageKey)
-              } catch (_error) {
-                return null
-              }
+            // 保存待ちに Monaco のモデルが破棄されても復元できるよう、最新の本文を保持する。
+            try {
+              this.currentCode = window.sessionStorage.getItem(this.storageKey)
+            } catch (_error) {
+              this.currentCode = null
             }
 
             this.syncCodeInput = () => {
-              const currentCode = this.getCurrentCode()
-              if (currentCode === null) return
+              if (this.currentCode === null) return
 
               for (const inputId of ["prolog-code", "test-code", "debug-code", "build-code"]) {
                 const codeInput = document.getElementById(inputId)
                 if (codeInput) {
-                  codeInput.value = currentCode
+                  codeInput.value = this.currentCode
                 }
               }
             }
@@ -596,10 +592,9 @@ defmodule MosaIdeWeb.EditorLive do
             }
 
             this.saveNow = () => {
-              const currentCode = this.editor ? this.editor.getValue() : this.pendingCode
-              if (typeof currentCode !== "string") return
+              if (this.currentCode === null) return
               try {
-                window.sessionStorage.setItem(this.storageKey, currentCode)
+                window.sessionStorage.setItem(this.storageKey, this.currentCode)
               } catch (_error) {
                 // プライベートブラウジング等で sessionStorage が使えない環境は無視する
               }
@@ -637,9 +632,19 @@ defmodule MosaIdeWeb.EditorLive do
 
             // 最初の編集やファイル読込で診断クリアを要求する。サーバーが受理するまでの間に届く
             // 古い診断を破棄できるよう、先に言語機能側へ要求開始を通知する。
-            this.requestDiagnosticsClear = () => {
-              window.dispatchEvent(new CustomEvent("mosa:diagnostics-clear-requested"))
-              this.pushEvent("clear_editor_diagnostics", {})
+            this.requestDiagnosticsClear = async () => {
+              const detail = { clear_seq: ++clearSeq }
+              window.dispatchEvent(new CustomEvent("mosa:diagnostics-clear-requested", { detail }))
+              try {
+                await this.pushEvent("clear_editor_diagnostics", detail)
+              } catch (_error) {
+                // 切断中の送信失敗で診断の反映や次のクリア要求を止めない。
+                if (detail.clear_seq === clearSeq) {
+                  const diagBar = document.getElementById("editor-diagnostics-bar")
+                  if (diagBar) delete diagBar.dataset.clearing
+                }
+                window.dispatchEvent(new CustomEvent("mosa:diagnostics-clear-failed", { detail }))
+              }
             }
 
             // 実行直後は診断バーがなくても、最初の編集で処理中の診断を無効化する。
@@ -653,7 +658,7 @@ defmodule MosaIdeWeb.EditorLive do
 
             this.applyLoadedCode = (nextCode) => {
               if (typeof nextCode !== "string") return
-              this.fileReadSeq += 1
+              this.loadSeq += 1
               this.submittedSinceEdit = false
 
               if (this.saveTimer) {
@@ -661,32 +666,17 @@ defmodule MosaIdeWeb.EditorLive do
                 this.saveTimer = null
               }
 
-              this.pendingCode = nextCode
-
-              if (this.editor) {
-                if (this.editor.getValue() !== nextCode) {
-                  this.editor.setValue(nextCode)
-                }
-                this.pendingCode = null
+              this.currentCode = nextCode
+              if (this.editor && this.editor.getModel?.() !== null && this.editor.getValue() !== nextCode) {
+                this.editor.setValue(nextCode)
               }
-
-              try {
-                window.sessionStorage.setItem(this.storageKey, nextCode)
-              } catch (_error) {
-                // sessionStorage 参照不可時はインメモリ同期のみで続行する
-              }
-
-              for (const inputId of ["prolog-code", "test-code", "debug-code", "build-code"]) {
-                const codeInput = document.getElementById(inputId)
-                if (codeInput) {
-                  codeInput.value = nextCode
-                }
-              }
+              this.saveNow()
+              this.syncCodeInput()
             }
 
             this.handleFileSelected = async (file) => {
               if (!file) return
-              const readSeq = ++this.fileReadSeq
+              const readSeq = ++this.loadSeq
 
               const fileName = file.name || "unknown"
               const lowerName = fileName.toLowerCase()
@@ -710,11 +700,11 @@ defmodule MosaIdeWeb.EditorLive do
               try {
                 buffer = await file.arrayBuffer()
               } catch (_error) {
-                if (readSeq !== this.fileReadSeq) return
+                if (readSeq !== this.loadSeq) return
                 this.showFileStatus("ファイルの読み込みに失敗しました。", true)
                 return
               }
-              if (readSeq !== this.fileReadSeq) return
+              if (readSeq !== this.loadSeq) return
 
               if (buffer.byteLength > this.maxCodeBytes) {
                 this.showFileStatus(
@@ -757,7 +747,7 @@ defmodule MosaIdeWeb.EditorLive do
             }
 
             this.downloadCurrentCode = () => {
-              let code = this.getCurrentCode()
+              let code = this.currentCode
               if (code === null) {
                 const codeInput = document.getElementById("prolog-code")
                 code = codeInput ? codeInput.value : ""
@@ -813,7 +803,11 @@ defmodule MosaIdeWeb.EditorLive do
             // LiveView の submit ハンドラより先に発火させて隠しフィールドへ最新コードを入れる
             this.onDocumentSubmit = (ev) => {
               const id = ev.target && ev.target.id
-              if (id === "preset-form") this.fileReadSeq += 1
+              if (id === "preset-form") {
+                ev.target.elements.load_seq.value = String(++this.loadSeq)
+                this.queryAtRequest = document.getElementById("prolog-query")?.value
+                return
+              }
               if (
                 id === "query-form" ||
                 id === "test-runner-form" ||
@@ -840,55 +834,43 @@ defmodule MosaIdeWeb.EditorLive do
               if (this.saveTimer) {
                 window.clearTimeout(this.saveTimer)
                 this.saveTimer = null
+                this.saveNow()
               }
 
               this.editor = editor
-
-              // マウント前に届いたプリセットや読込済みコードがあれば最優先で適用する
-              if (this.pendingCode !== null) {
-                if (this.pendingCode !== editor.getValue()) {
-                  editor.setValue(this.pendingCode)
-                }
-                this.pendingCode = null
-              } else {
-                // 退避済みコードがあれば先に復元してから変更監視を開始する
-                try {
-                  const saved = window.sessionStorage.getItem(this.storageKey)
-                  if (saved !== null && saved !== editor.getValue()) {
-                    editor.setValue(saved)
-                  }
-                } catch (_error) {
-                  // sessionStorage 参照不可時は初期コードのまま続行する
-                }
+              if (this.currentCode === null) {
+                this.currentCode = editor.getValue()
+              } else if (this.currentCode !== editor.getValue()) {
+                editor.setValue(this.currentCode)
               }
 
               this.syncCodeInput()
 
               this.contentDisposable = editor.onDidChangeModelContent(() => {
-                // setValue によるファイル・プリセット反映時は呼び出し側で診断を消去する。
-                if (this.pendingCode !== null) return
-                this.fileReadSeq += 1
+                if (editor.getModel?.() === null) return
+                const code = editor.getValue()
+                if (code === this.currentCode) return
+                this.currentCode = code
+                this.loadSeq += 1
                 this.scheduleSave()
                 this.invalidateDiagnosticsOnEdit()
               })
             }
 
             this.handleEvent("prolog:load_preset", (payload) => {
-              if (!payload || typeof payload !== "object") return
-
-              if (typeof payload.code === "string") {
-                this.applyLoadedCode(payload.code)
-              }
+              // 送信後の編集・ファイル選択・別のサンプル読込を優先する。
+              if (payload?.load_seq !== String(this.loadSeq) || typeof payload.code !== "string") return
+              // 応答待ちに旧本文で開始された処理の診断も無効化する。
+              const submitted = this.submittedSinceEdit
+              this.applyLoadedCode(payload.code)
+              if (submitted) this.requestDiagnosticsClear()
               if (typeof payload.query === "string") {
                 const queryInput = document.getElementById("prolog-query")
-                if (queryInput) {
+                if (queryInput && queryInput.value === this.queryAtRequest) {
                   queryInput.value = payload.query
                   queryInput.dispatchEvent(new Event("input", { bubbles: true }))
                 }
-                const debugExprInput = document.getElementById("debug-expression")
-                if (debugExprInput) {
-                  debugExprInput.value = payload.query
-                }
+                this.syncDebugExpression()
               }
               if (typeof payload.label === "string" && payload.label.length > 0) {
                 this.showFileStatus(`サンプル「${payload.label}」を読み込みました。`, false)
@@ -905,7 +887,7 @@ defmodule MosaIdeWeb.EditorLive do
           },
 
           destroyed() {
-            this.fileReadSeq += 1
+            this.loadSeq += 1
             this.saveNow()
             this.el.removeEventListener("lme:editor_mounted", this.onEditorMounted)
             document.removeEventListener("submit", this.onDocumentSubmit, true)
@@ -921,7 +903,7 @@ defmodule MosaIdeWeb.EditorLive do
               this.contentDisposable = null
             }
             this.editor = null
-            this.pendingCode = null
+            this.currentCode = null
           }
         }
       </script>
@@ -1217,21 +1199,21 @@ defmodule MosaIdeWeb.EditorLive do
     {:noreply, socket}
   end
 
-  def handle_event("load_preset", %{"preset" => preset_id}, socket) when is_binary(preset_id) do
+  def handle_event("load_preset", %{"preset" => preset_id, "load_seq" => seq}, socket)
+      when is_binary(preset_id) and is_binary(seq) and byte_size(seq) in 1..16 do
     case find_sample_preset(preset_id) do
       nil ->
         {:noreply, socket}
 
       preset ->
+        # 本文とクエリは Hook が要求番号を照合してから反映する。
         socket =
           socket
           |> assign(:selected_preset, preset.id)
-          |> assign(:code, preset.code)
-          |> assign(:query_form, to_form(%{"expression" => preset.query}, as: :query))
-          |> assign(:debug_form, to_form(%{"expression" => preset.query}, as: :debug))
           |> invalidate_running_diagnostics()
           |> clear_all_diagnostics()
           |> push_event("prolog:load_preset", %{
+            load_seq: seq,
             id: preset.id,
             label: preset.label,
             code: preset.code,
@@ -1246,7 +1228,7 @@ defmodule MosaIdeWeb.EditorLive do
     {:noreply, socket}
   end
 
-  def handle_event("clear_editor_diagnostics", _params, socket) do
+  def handle_event("clear_editor_diagnostics", params, socket) do
     socket = invalidate_running_diagnostics(socket)
 
     socket =
@@ -1256,8 +1238,14 @@ defmodule MosaIdeWeb.EditorLive do
         socket
       end
 
-    # クライアントはこの受理応答が届くまで、それ以前に送出された古い診断を破棄する
-    {:noreply, push_event(socket, "prolog:diagnostics_cleared", %{})}
+    # 診断が空でも、クライアントが最新の要求の完了を判定できるように応答する。
+    ack =
+      case params do
+        %{"clear_seq" => seq} when is_integer(seq) and seq > 0 -> %{clear_seq: seq}
+        _ -> %{}
+      end
+
+    {:noreply, push_event(socket, "prolog:diagnostics_cleared", ack)}
   end
 
   def handle_event("start_debug", %{"debug" => debug_params}, socket) when is_map(debug_params) do
@@ -1841,47 +1829,50 @@ defmodule MosaIdeWeb.EditorLive do
          body: "現在クエリを実行中です。完了を待つか「停止 / リセット」を押してください。"
        })}
     else
-      trimmed = String.trim(expression)
+      # 末尾の空白は 0' の文字コード記法に含まれ得るため QueryNormalizer に任せる。
+      trimmed = String.trim_leading(expression)
       socket = socket |> clear_flash() |> assign(:code, code)
 
-      if trimmed == "" do
-        {:noreply,
-         socket
-         |> append_output(%{
-           kind: :error,
-           query: "",
-           body: "クエリを入力してください（例: X = hello.）。"
-         })
-         |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))}
-      else
-        case active_session_pid(socket) do
-          {:ok, session_pid} ->
-            run_seq = socket.assigns.run_seq + 1
+      case QueryNormalizer.normalize(trimmed) do
+        {:error, reason} ->
+          {:noreply,
+           socket
+           |> append_output(%{
+             kind: :error,
+             query: trimmed,
+             body: format_execution_error(reason)
+           })
+           |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))}
 
-            {:noreply,
-             socket
-             |> assign(:status, :running)
-             |> assign(:running_query, trimmed)
-             |> assign(:run_seq, run_seq)
-             |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))
-             |> start_async(:run_execution, fn ->
-               {run_seq, execute_code_and_query(session_pid, code, trimmed)}
-             end)}
+        {:ok, _normalized} ->
+          case active_session_pid(socket) do
+            {:ok, session_pid} ->
+              run_seq = socket.assigns.run_seq + 1
 
-          :stopped ->
-            socket = mark_session_stopped(socket)
+              {:noreply,
+               socket
+               |> assign(:status, :running)
+               |> assign(:running_query, trimmed)
+               |> assign(:run_seq, run_seq)
+               |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))
+               |> start_async(:run_execution, fn ->
+                 {run_seq, execute_code_and_query(session_pid, code, trimmed)}
+               end)}
 
-            {:noreply,
-             socket
-             |> append_output(%{
-               kind: :error,
-               query: trimmed,
-               body:
-                 socket.assigns.session_error ||
-                   "Mosa セッションが停止しています。「停止 / リセット」を押して再起動してください。"
-             })
-             |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))}
-        end
+            :stopped ->
+              socket = mark_session_stopped(socket)
+
+              {:noreply,
+               socket
+               |> append_output(%{
+                 kind: :error,
+                 query: trimmed,
+                 body:
+                   socket.assigns.session_error ||
+                     "Mosa セッションが停止しています。「停止 / リセット」を押して再起動してください。"
+               })
+               |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))}
+          end
       end
     end
   end
@@ -2208,42 +2199,44 @@ defmodule MosaIdeWeb.EditorLive do
          "現在デバッグ処理を実行中です。完了を待つか「停止 / リセット」を押してください。"
        )}
     else
-      trimmed = String.trim(expression)
+      trimmed = String.trim_leading(expression)
       socket = socket |> clear_flash() |> assign(:code, code)
 
-      if trimmed == "" do
-        {:noreply,
-         socket
-         |> assign_debug_validation_error("デバッグするクエリを入力してください（例: grandparent(alice, Who).）。")
-         |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))}
-      else
-        case ensure_debug_session(socket) do
-          {:ok, debug_pid, socket} ->
-            seq = socket.assigns.debug_run_seq + 1
+      case QueryNormalizer.normalize(trimmed) do
+        {:error, reason} ->
+          {:noreply,
+           socket
+           |> assign_debug_validation_error(format_debug_error(reason))
+           |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))}
 
-            {:noreply,
-             socket
-             |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))
-             |> assign(:debug_phase, :idle)
-             |> assign(:debug_busy?, true)
-             |> assign(:debug_query, trimmed)
-             |> assign(:debug_entries, [])
-             |> assign(:debug_total_steps, 0)
-             |> assign(:debug_goal_stack, [])
-             |> assign(:debug_output_lines, [])
-             |> assign(:debug_error, nil)
-             |> assign(:debug_run_seq, seq)
-             |> start_async(:run_debug, fn ->
-               {seq, :start, DebugSession.start_trace(debug_pid, code, trimmed)}
-             end)}
+        {:ok, _normalized} ->
+          case ensure_debug_session(socket) do
+            {:ok, debug_pid, socket} ->
+              seq = socket.assigns.debug_run_seq + 1
 
-          {:error, reason, socket} ->
-            {:noreply,
-             socket
-             |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))
-             |> assign(:debug_phase, :error)
-             |> assign(:debug_error, format_session_error(reason))}
-        end
+              {:noreply,
+               socket
+               |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))
+               |> assign(:debug_phase, :idle)
+               |> assign(:debug_busy?, true)
+               |> assign(:debug_query, trimmed)
+               |> assign(:debug_entries, [])
+               |> assign(:debug_total_steps, 0)
+               |> assign(:debug_goal_stack, [])
+               |> assign(:debug_output_lines, [])
+               |> assign(:debug_error, nil)
+               |> assign(:debug_run_seq, seq)
+               |> start_async(:run_debug, fn ->
+                 {seq, :start, DebugSession.start_trace(debug_pid, code, trimmed)}
+               end)}
+
+            {:error, reason, socket} ->
+              {:noreply,
+               socket
+               |> assign(:query_form, to_form(%{"expression" => expression}, as: :query))
+               |> assign(:debug_phase, :error)
+               |> assign(:debug_error, format_session_error(reason))}
+          end
       end
     end
   end
@@ -2556,6 +2549,9 @@ defmodule MosaIdeWeb.EditorLive do
   end
 
   defp max_trace_entries, do: @max_trace_entries
+
+  defp format_debug_error(:empty_query),
+    do: "デバッグするクエリを入力してください（例: grandparent(alice, Who).）。"
 
   defp format_debug_error(:invalid_command),
     do: "不正なデバッグコマンドを受信しました。"

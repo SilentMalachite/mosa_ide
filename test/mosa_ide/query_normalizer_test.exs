@@ -105,6 +105,25 @@ defmodule MosaIde.QueryNormalizerTest do
   end
 
   describe "文字コード記法 0'・日本語識別子・graphic 記号末尾の境界ケース" do
+    test "未完の文字コードエスケープが補完ピリオドを消費しないよう送信前に拒否する" do
+      assert {:error, :unterminated_quote} = QueryNormalizer.normalize("X is 0'\\")
+      assert {:ok, "X is 0'\\.."} = QueryNormalizer.normalize("X is 0'\\.")
+    end
+
+    test "行末の文字コード記法に含まれる空白を保持し、後続の空白とコメントだけを除去する" do
+      for space <- [" ", "\u3000", "\u00A0"] do
+        query = "X is 0'" <> space
+
+        for suffix <- ["", ".", " % space", "% space\r\n", "  /* space */  "] do
+          assert QueryNormalizer.normalize(query <> suffix) == {:ok, query <> "."}
+        end
+      end
+
+      assert {:ok, "X is 0'　 + 1."} = QueryNormalizer.normalize("X is 0'　% 全角空白\n  + 1")
+      assert {:error, :multiple_goals} = QueryNormalizer.normalize("X is 0' . Y = 1.")
+      assert {:error, :unterminated_quote} = QueryNormalizer.normalize("X is 0'")
+    end
+
     test "0''', 0'\\', 0'\\\\, 0'%, 0'. を正しく扱い、英数字および日本語識別子末尾の 0' を誤認しない" do
       assert {:ok, "X is 0'''."} = QueryNormalizer.normalize("X is 0'''")
       assert {:ok, "X is 0'''."} = QueryNormalizer.normalize("X is 0'''.")
@@ -146,6 +165,21 @@ defmodule MosaIde.QueryNormalizerTest do
   end
 
   describe "複数ゴールの検出と非文末ピリオドの識別" do
+    test "mosa が空白として扱う文字の前で文末を認識し、引用内の空白は保持する" do
+      spaces =
+        [?\v, ?\f, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F] ++
+          Enum.to_list(0x2000..0x200A)
+
+      for cp <- spaces do
+        space = <<cp::utf8>>
+        assert QueryNormalizer.normalize("X=1." <> space <> "Y=2.") == {:error, :multiple_goals}
+        assert QueryNormalizer.normalize("X=1." <> space) == {:ok, "X=1."}
+        assert QueryNormalizer.normalize(space) == {:error, :empty_query}
+        assert QueryNormalizer.normalize("X=0'" <> space) == {:ok, "X=0'" <> space <> "."}
+        assert QueryNormalizer.normalize("X='#{space}'") == {:ok, "X='#{space}'."}
+      end
+    end
+
     test "文末ピリオドの後に 2 つ目のゴールが続く場合は {:error, :multiple_goals} を返す" do
       assert {:error, :multiple_goals} = QueryNormalizer.normalize("X = 1. Y = 2.")
       assert {:error, :multiple_goals} = QueryNormalizer.normalize("X = 1 ; X = 2. Y = 3.")

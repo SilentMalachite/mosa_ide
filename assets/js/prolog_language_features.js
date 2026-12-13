@@ -15,18 +15,19 @@ import {
   getModelAnalysis,
   isClauseHeadTerminator,
   isGraphicChar,
-  isInsideCommentOrQuote,
   isPrologIdentCodePoint,
   isVariableStartCodePoint,
   readTextBeforeCursorBounded,
   scanParenthesizedArgs,
+  scanPrologPrefix,
   skipToNextSentence,
   skipWsAndComments,
 } from "./prolog_completion.js"
 
 export const DIAGNOSTICS_MARKER_OWNER = "mosa-ide-diagnostics"
-// 編集による診断クリア要求（フックが送出）と、サーバーからの受理応答イベント名
+// 診断クリアの要求・送信失敗（フックが送出）と、サーバーからの受理応答イベント名
 export const DIAGNOSTICS_CLEAR_REQUESTED_EVENT = "mosa:diagnostics-clear-requested"
+export const DIAGNOSTICS_CLEAR_FAILED_EVENT = "mosa:diagnostics-clear-failed"
 export const DIAGNOSTICS_CLEARED_EVENT = "phx:prolog:diagnostics_cleared"
 
 const MAX_ARITY_LOOKAHEAD_LINES = 30
@@ -55,7 +56,7 @@ let pendingRawMarkers = null
 let pendingRawMarkersAt = 0
 let pendingRevealPayload = null
 let pendingRevealAt = 0
-let pendingClearAcks = 0
+let pendingClearSeq = null
 let clearRequestedAt = 0
 
 /**
@@ -226,14 +227,18 @@ export function extractUserPredicateDefinitions(fullText) {
 }
 
 function isModuleColonAt(line, index) {
-  return (
-    line[index] === ":" && extractModuleNameBeforeColon(line, index) !== null
-  )
+  if (line[index] !== ":" || line.startsWith(":-", index)) return false
+  if (/\s/.test(line[index - 1]) || line.endsWith("*/", index)) {
+    return scanPrologPrefix(line.slice(0, index + 1)).moduleName !== null
+  }
+  return extractModuleNameBeforeColon(line, index) !== null
 }
 
 function isBlockCommentBoundaryAt(line, index) {
   return (
     line.startsWith("/*", index) ||
+    line.startsWith("*/", index) ||
+    (index > 0 && line[index] === "/" && line[index - 1] === "*") ||
     (index > 0 && line[index] === "*" && line[index - 1] === "/")
   )
 }
@@ -437,7 +442,9 @@ export function extractPredicateTargetAtPosition(model, position) {
     column: token.startIdx + 1,
   }
   const bounded = readTextBeforeCursorBounded(model, tokenStartPosition)
-  if (bounded.text === null || isInsideCommentOrQuote(bounded.text)) {
+  if (bounded.text === null) return null
+  const { inside, moduleName } = scanPrologPrefix(bounded.text)
+  if (inside) {
     return null
   }
 
@@ -445,21 +452,10 @@ export function extractPredicateTargetAtPosition(model, position) {
   // この区間でコメント・クォート状態は変化しない。全文走査の二重実行を避けるため再判定しない。
 
   const beforeToken = lineContent.slice(0, token.startIdx)
-  let moduleName = null
-  let contextKind = "general"
-
-  if (
-    token.startIdx > 0 &&
-    lineContent[token.startIdx - 1] === ":" &&
-    !lineContent.startsWith(":-", token.startIdx - 1)
-  ) {
-    moduleName = extractModuleNameBeforeColon(lineContent, token.startIdx - 1)
-    if (moduleName) {
-      contextKind = "module_qualified"
-    }
-  }
+  let contextKind = moduleName ? "module_qualified" : "general"
 
   if (contextKind === "general") {
+    const afterName = skipWsAndComments(lineContent, token.endIdx)
     const libMatch = beforeToken.match(/library\s*\(\s*$/)
     const prevBeforeLib =
       libMatch && libMatch.index > 0
@@ -471,9 +467,9 @@ export function extractPredicateTargetAtPosition(model, position) {
       contextKind = "directive"
     } else if (
       !token.isSymbol &&
-      lineContent[token.endIdx] === ":" &&
-      !lineContent.startsWith(":-", token.endIdx) &&
-      lineContent[token.endIdx + 1] !== ":"
+      lineContent[afterName] === ":" &&
+      !lineContent.startsWith(":-", afterName) &&
+      lineContent[afterName + 1] !== ":"
     ) {
       // `lists:member(...)` の `lists` 側（モジュール修飾子名）
       contextKind = "module_prefix"
@@ -911,11 +907,11 @@ function isLiveEditor(editor) {
 }
 
 // 編集によるクリア要求をサーバーが受理するまでは、それ以前に送出済みの古い診断が届きうる。
-// LiveView のイベントは順序保証されるため、受理応答が届くまで非空の診断を破棄すればよい。
+// LiveView のイベントは順序保証されるため、最新の要求への応答だけを待てばよい。
 function isAwaitingClearAck() {
-  if (pendingClearAcks <= 0) return false
+  if (pendingClearSeq === null) return false
   if (Date.now() - clearRequestedAt >= CLEAR_ACK_TIMEOUT_MS) {
-    pendingClearAcks = 0
+    pendingClearSeq = null
     return false
   }
   return true
@@ -993,13 +989,13 @@ export function initPrologDiagnosticsListener() {
       pendingRevealAt = Date.now()
     }
   }
-  globalClearRequestedListener = () => {
-    pendingClearAcks += 1
+  globalClearRequestedListener = (event) => {
+    pendingClearSeq = event.detail?.clear_seq ?? 0
     clearRequestedAt = Date.now()
     pendingRawMarkers = null
   }
-  globalClearedListener = () => {
-    pendingClearAcks = Math.max(0, pendingClearAcks - 1)
+  globalClearedListener = (event) => {
+    if ((event.detail?.clear_seq ?? 0) === pendingClearSeq) pendingClearSeq = null
   }
 
   registeredWindow.addEventListener(
@@ -1016,6 +1012,10 @@ export function initPrologDiagnosticsListener() {
   )
   registeredWindow.addEventListener(
     DIAGNOSTICS_CLEARED_EVENT,
+    globalClearedListener
+  )
+  registeredWindow.addEventListener(
+    DIAGNOSTICS_CLEAR_FAILED_EVENT,
     globalClearedListener
   )
   return true
@@ -1046,6 +1046,10 @@ function teardownGlobalDiagnosticsListeners() {
         DIAGNOSTICS_CLEARED_EVENT,
         globalClearedListener
       )
+      registeredWindow.removeEventListener(
+        DIAGNOSTICS_CLEAR_FAILED_EVENT,
+        globalClearedListener
+      )
     }
   }
   registeredWindow = null
@@ -1053,7 +1057,7 @@ function teardownGlobalDiagnosticsListeners() {
   globalRevealListener = null
   globalClearRequestedListener = null
   globalClearedListener = null
-  pendingClearAcks = 0
+  pendingClearSeq = null
 }
 
 function flushPendingDiagnosticsToEditor(monaco, editor) {

@@ -416,6 +416,31 @@ test("createQueryHistory は履歴移動・ドラフト復元・編集時リセ�
   assert.deepEqual(reloaded.getEntries(), ["first(X).", "second(Y)."])
 })
 
+test("履歴の保存・再読込で文字コードの空白を1文字だけ残し、通常の末尾空白と区別する", () => {
+  const storage = createMemoryStorage()
+  const history = createQueryHistory({ storage })
+  const queries = ["X is 0' ", "X is 0'\u3000", "X is 0'\u00a0"]
+
+  for (const query of queries) {
+    history.record(`  ${query}  `)
+    assert.equal(history.navigateUp("").value, query)
+    history.record(query)
+  }
+  assert.deepEqual(JSON.parse(storage.getItem(DEFAULT_QUERY_HISTORY_STORAGE_KEY)), queries)
+
+  const reloaded = createQueryHistory({ storage })
+  for (const query of [...queries].reverse()) {
+    assert.equal(reloaded.navigateUp("").value, query)
+  }
+
+  assert.deepEqual(sanitizeHistoryEntries(["X = '0'  ", "true. % 0'  ", "X is 0'"]), [
+    "X = '0'",
+    "true. % 0'",
+    "X is 0'",
+  ])
+  assert.deepEqual(appendQueryHistoryEntry([], "X is 0' ", { maxQueryLength: 7 }), [])
+})
+
 test("createQueryHistory は sessionStorage 破損や例外発生時でも安全にフォールバックする", () => {
   const brokenJsonStorage = createMemoryStorage({
     [DEFAULT_QUERY_HISTORY_STORAGE_KEY]: "{broken json",

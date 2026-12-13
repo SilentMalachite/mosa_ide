@@ -99,11 +99,11 @@ function isVariablePrefix(prefix) {
   )
 }
 
-export function extractModuleNameBeforeColon(line, colonIndex) {
+export function extractModuleNameBeforeColon(line, colonIndex, nameEnd = colonIndex) {
   if (colonIndex <= 0 || line[colonIndex] !== ":") return null
   if (line.startsWith(":-", colonIndex)) return null
 
-  const beforeColon = line.slice(0, colonIndex)
+  const beforeColon = line.slice(0, nameEnd)
   let idx = beforeColon.length
   while (idx > 0) {
     const prev = codePointBefore(beforeColon, idx)
@@ -119,10 +119,9 @@ export function extractModuleNameBeforeColon(line, colonIndex) {
     return null
   }
 
-  const prevChar = idx > 0 ? beforeColon[idx - 1] : ""
-  if (prevChar === ":" || GRAPHIC_CHARS.has(prevChar)) {
-    return null
-  }
+  // `run:-lists:member` のように演算子と識別子は空白がなくても区切れる。
+  // `a:b:c` の途中の b は単独のモジュール名として扱わない。
+  if (beforeColon[idx - 1] === ":") return null
 
   return moduleName
 }
@@ -389,26 +388,52 @@ function stepPrologScan(
   }
 }
 
-/**
- * カーソル直前までのテキストを単一パスで走査し、
- * 行コメント・ブロックコメント・クォートリテラル内部かどうかを判定する。
- */
-export function isInsideCommentOrQuote(textBeforeCursor) {
+function isLayoutChar(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\u3000"
+}
+
+// コメント・引用符の判定と同じ走査で、述語名の直前にある修飾子も調べる。
+// 空白・コメントは読み飛ばすが、文字コード記法や引用中のコロンは区切りにしない。
+export function scanPrologPrefix(textBeforeCursor, prefixLength = 0) {
   if (typeof textBeforeCursor !== "string" || textBeforeCursor.length === 0) {
-    return false
+    return { inside: false, moduleName: null }
   }
 
   let state = "normal"
   let prevIdent = false
+  const predicateStart = textBeforeCursor.length - prefixLength
+  let tokenEnd = 0
+  let colonIndex = -1
+  let nameEnd = 0
 
   for (let i = 0; i < textBeforeCursor.length; ) {
     const step = stepPrologScan(textBeforeCursor, i, state, prevIdent)
+    if (
+      i < predicateStart &&
+      state === "normal" &&
+      step.kind !== "line_comment_start" &&
+      step.kind !== "block_comment_start" &&
+      !isLayoutChar(step.ch)
+    ) {
+      colonIndex = step.ch === ":" ? i : -1
+      nameEnd = tokenEnd
+      tokenEnd = step.kind === "normal" && step.nextPrevIdent ? step.nextIndex : 0
+    }
     i = step.nextIndex
     state = step.nextState
     prevIdent = step.nextPrevIdent
   }
 
-  return state !== "normal"
+  return {
+    inside: state !== "normal",
+    moduleName: colonIndex < 0
+      ? null
+      : extractModuleNameBeforeColon(textBeforeCursor, colonIndex, nameEnd),
+  }
+}
+
+export function isInsideCommentOrQuote(textBeforeCursor) {
+  return scanPrologPrefix(textBeforeCursor).inside
 }
 
 export function codePointBefore(text, endIndex) {
@@ -450,19 +475,18 @@ export function extractPrefixBeforeCursor(lineBeforeCursor) {
   while (
     gIdx > 0 &&
     GRAPHIC_CHARS.has(lineBeforeCursor[gIdx - 1]) &&
+    !lineBeforeCursor.endsWith("*/", gIdx) &&
     lineBeforeCursor[gIdx - 1] !== ":"
   ) {
     gIdx -= 1
   }
 
   if (
-    gIdx < lineBeforeCursor.length &&
     gIdx > 0 &&
-    lineBeforeCursor[gIdx - 1] === ":"
+    gIdx < lineBeforeCursor.length &&
+    scanPrologPrefix(lineBeforeCursor, lineBeforeCursor.length - gIdx).moduleName
   ) {
-    if (extractModuleNameBeforeColon(lineBeforeCursor, gIdx - 1)) {
-      return lineBeforeCursor.slice(gIdx)
-    }
+    return lineBeforeCursor.slice(gIdx)
   }
 
   for (const opPrefix of ["=..", "=.", "\\+", "\\"]) {
@@ -495,11 +519,12 @@ export function extractPrefixBeforeCursor(lineBeforeCursor) {
  * - `"general"`: 一般ゴール・節本体
  */
 export function detectCompletionContext(textBeforeCursor, lineBeforeCursor) {
-  if (isInsideCommentOrQuote(textBeforeCursor)) {
+  const line = typeof lineBeforeCursor === "string" ? lineBeforeCursor : ""
+  const prefix = extractPrefixBeforeCursor(textBeforeCursor || line)
+  const { inside, moduleName } = scanPrologPrefix(textBeforeCursor, prefix.length)
+  if (inside) {
     return { type: "suppressed", prefix: "" }
   }
-
-  const line = typeof lineBeforeCursor === "string" ? lineBeforeCursor : ""
 
   // 日本語識別子との連結（例: マイlibrary(）を誤認しないよう直前コードポイントで境界判定する
   const libMatch = /library\(\s*([^\s(),.]*)$/.exec(line)
@@ -513,22 +538,12 @@ export function detectCompletionContext(textBeforeCursor, lineBeforeCursor) {
     }
   }
 
-  const prefix = extractPrefixBeforeCursor(line)
   if (isVariablePrefix(prefix)) {
     return { type: "suppressed", prefix }
   }
 
-  const beforePrefixEnd = line.length - prefix.length
-
-  if (beforePrefixEnd > 0 && line[beforePrefixEnd - 1] === ":") {
-    const moduleName = extractModuleNameBeforeColon(line, beforePrefixEnd - 1)
-    if (moduleName) {
-      return {
-        type: "module_qualified",
-        moduleName,
-        prefix,
-      }
-    }
+  if (moduleName) {
+    return { type: "module_qualified", moduleName, prefix }
   }
 
   const directiveMatch = /^\s*:-\s*([^\s(),.:]*)$/.exec(line)
@@ -641,13 +656,7 @@ export function skipWsAndComments(text, startIndex) {
   let i = startIndex
   while (i < text.length) {
     const ch = text[i]
-    if (
-      ch === " " ||
-      ch === "\t" ||
-      ch === "\n" ||
-      ch === "\r" ||
-      ch === "\u3000"
-    ) {
+    if (isLayoutChar(ch)) {
       i += 1
       continue
     }
@@ -672,16 +681,7 @@ export function isEndPeriodAt(text, dotIndex) {
   if (text[dotIndex] !== ".") return false
   const next = text[dotIndex + 1]
   if (next === undefined) return true
-  if (
-    next === " " ||
-    next === "\t" ||
-    next === "\n" ||
-    next === "\r" ||
-    next === "\u3000" ||
-    next === "%"
-  ) {
-    return true
-  }
+  if (isLayoutChar(next) || next === "%") return true
   return text.startsWith("/*", dotIndex + 1)
 }
 
@@ -716,9 +716,13 @@ export function scanParenthesizedArgs(text, openParenIndex) {
   let hasContent = false
   let state = "normal"
   let prevIdent = false
+  let prevGraphic = false
 
   for (let i = openParenIndex + 1; i < text.length; ) {
+    // 閉じ忘れた節ごとに後続の全節を走査しない。=.. などの記号内の点は除く。
+    if (state === "normal" && !prevGraphic && isEndPeriodAt(text, i)) return null
     const step = stepPrologScan(text, i, state, prevIdent)
+    prevGraphic = step.kind === "normal" && isGraphicChar(step.ch)
 
     if (
       step.kind === "char_code" ||
@@ -755,13 +759,7 @@ export function scanParenthesizedArgs(text, openParenIndex) {
         braceDepth === 0
       ) {
         argCount += 1
-      } else if (
-        ch !== " " &&
-        ch !== "\t" &&
-        ch !== "\n" &&
-        ch !== "\r" &&
-        ch !== "\u3000"
-      ) {
+      } else if (!isLayoutChar(ch)) {
         hasContent = true
       }
     }
@@ -953,6 +951,14 @@ export function formatInlineCodeSpan(text) {
   return needsPadding ? `${fence} ${str} ${fence}` : `${fence}${str}${fence}`
 }
 
+// 既存の引数を残す場合は、Monaco 用にエスケープする前の引用付き述語名を使う。
+// 動的辞書の引数は Arg1, Arg2, ... なので、名前に括弧があっても最後の ( が引数開始。
+function insertionName(item) {
+  if (item.kind !== "stdlib" || !item.signature?.startsWith("'")) return item.name
+  const openParen = item.arity > 0 ? item.signature.lastIndexOf("(") : -1
+  return openParen < 0 ? item.signature : item.signature.slice(0, openParen)
+}
+
 /**
  * 辞書項目・バッファ内ユーザー定義述語・文脈情報から Monaco 補完候補配列を構築する。
  */
@@ -981,7 +987,7 @@ export function buildCompletionItems({
 
     const suppressSnippetParens =
       charAfterCursor === "(" && item.kind !== "library"
-    const insertText = suppressSnippetParens ? item.name : item.snippet
+    const insertText = suppressSnippetParens ? insertionName(item) : item.snippet
     const useSnippetRule = !suppressSnippetParens && snippetRule !== undefined
 
     const suggestion = {

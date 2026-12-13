@@ -415,6 +415,20 @@ defmodule MosaIde.TraceParserTest do
   end
 
   describe "choice_prompt?/1 と choice_prompt?/2" do
+    test "束縛値の引用アトムに含まれるポート表記を解の一部として保持する" do
+      for line <- [
+            "X = ' Call: (1) foo'",
+            "X = f('it''s 例外: (2) bad ? '), Y = b",
+            "it's X = [a,'a\\'b Exit: (3) foo']"
+          ] do
+        assert TraceParser.choice_prompt?(line, vars: ["X"])
+        assert %{entries: [], output_lines: [^line]} = TraceParser.parse_chunk(line)
+
+        done = line <> "."
+        assert %{entries: [], output_lines: [^done]} = TraceParser.parse_chunk(done <> "\n?- ")
+      end
+    end
+
     test "選択点待機中の出力を true、確定済み・プロンプト・ポート行・不正形式を false と判定する" do
       assert TraceParser.choice_prompt?("true")
       assert TraceParser.choice_prompt?("hitrue")

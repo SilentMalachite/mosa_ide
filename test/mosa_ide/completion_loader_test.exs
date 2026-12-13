@@ -22,6 +22,24 @@ defmodule MosaIde.CompletionLoaderTest do
   end
 
   describe "parse_module_source/1" do
+    test "述語と DCG 規則は展開後のアリティが mosa の上限 1024 以内であること" do
+      assert {:ok, %{exports: [{"pred", 1024}, {"rule", 1024}]}} =
+               CompletionLoader.parse_module_source(":- module(x,[pred/1024,rule//1022]).")
+
+      for item <- ["pred/1025", "rule//1023", "pred/99999999999999999999"] do
+        assert {:error, :invalid_module_directive} =
+                 CompletionLoader.parse_module_source(":- module(x,[#{item}]).")
+      end
+
+      assert :error ==
+               CompletionCatalog.normalize_entry(%{
+                 kind: :stdlib,
+                 module: "x",
+                 name: "pred",
+                 arity: 1025
+               })
+    end
+
     test "複数行・コメント混在・日本語述語・クォート・記号演算子・op/3・DCG を正しく解析する" do
       source = """
       % 先頭コメント
@@ -147,10 +165,10 @@ defmodule MosaIde.CompletionLoaderTest do
       assert parsed.ops == [%{priority: 1100, type: "xfy", operators: [";"]}]
     end
 
-    test "全角空白（U+3000）区切り・文末ピリオド後続全角空白および基数リテラルを正しく解析する" do
+    test "Unicode 空白による区切り・文末ピリオド後続全角空白および基数リテラルを正しく解析する" do
       source =
         ":-　encoding(utf8).　\n" <>
-          ":-　module(fullwidth_mod,　[foo/2'10,　bar/16'a,　op(16'1f4,　yfx,　myop)]).　\n" <>
+          ":-\u00A0module(fullwidth_mod,　[foo/2'10,\u202Fbar/16'a,　op(16'1f4,　yfx,　myop)]).　\n" <>
           "foo(X, X).\n"
 
       assert {:ok, parsed} = CompletionLoader.parse_module_source(source)
@@ -184,6 +202,29 @@ defmodule MosaIde.CompletionLoaderTest do
   end
 
   describe "模擬ディレクトリからの抽出・境界保護・フォールバック" do
+    test "挿入時に必要な引用は復元し、検索用の名前と通常の述語・演算子は維持する", %{
+      tmp_dir: dir
+    } do
+      File.write!(Path.join(dir, "my-lib.pl"), """
+      :- module('my-lib', ['foo-bar'/1, 'a''b'/1, 'a(b'/1, ' Upper '/0, 日本語/1, (=)/2]).
+      """)
+
+      by_name =
+        CompletionLoader.load(library_dirs: [dir], cache: false).items
+        |> Enum.filter(&(&1.module == "my-lib"))
+        |> Map.new(&{&1.name, &1})
+
+      assert by_name["my-lib"].snippet == "'my-lib'"
+      assert by_name["foo-bar"].signature == "'foo-bar'(Arg1)"
+      assert by_name["foo-bar"].snippet == "'foo-bar'(${1:Arg1})"
+      assert by_name["foo-bar"].indicator == "'foo-bar'/1"
+      assert by_name["a'b"].signature == "'a''b'(Arg1)"
+      assert by_name["a(b"].signature == "'a(b'(Arg1)"
+      assert by_name[" Upper "].snippet == "' Upper '"
+      assert by_name["日本語"].signature == "日本語(Arg1)"
+      assert by_name["="].signature == "=(Arg1, Arg2)"
+    end
+
     test "標準ライブラリ群を統合し静的解説を優先保持、空エクスポートモジュールは登録しない", %{
       tmp_dir: tmp_dir,
       cache_id: cache_id
@@ -421,7 +462,7 @@ defmodule MosaIde.CompletionLoaderTest do
   end
 
   describe "キャッシュとパス探索" do
-    test "キャッシュヒット・ファイル変更による自動無効化・reload/1・clear_cache/1 が正しく動作する", %{
+    test "同じサイズと更新日時でも内容の変更で補完候補と ETag を更新し、reload/1・clear_cache/1 も動作する", %{
       tmp_dir: tmp_dir,
       cache_id: cache_id
     } do
@@ -430,6 +471,7 @@ defmodule MosaIde.CompletionLoaderTest do
 
       mod_file = Path.join(lib_dir, "alpha.pl")
       File.write!(mod_file, ":- module(alpha, [first_pred/1]).\n")
+      original = File.stat!(mod_file)
 
       opts = [library_dirs: [lib_dir], mosa_bin: :none, cache_id: cache_id]
 
@@ -442,14 +484,25 @@ defmodule MosaIde.CompletionLoaderTest do
       assert second.from_cache == true
       assert second.fingerprint == first.fingerprint
       assert second.items == first.items
+      old_response = CompletionLoader.encoded_response(opts)
 
-      # ファイルを変更（サイズも変えて同一秒内変更でも確実にフィンガープリント更新）
-      File.write!(mod_file, ":- module(alpha, [first_pred/1, second_pred/2]).\n")
+      # 同一秒内の上書きを、実行タイミングに依存せず再現する。
+      File.write!(mod_file, ":- module(alpha, [other_pred/2]).\n")
+      File.touch!(mod_file, original.mtime)
+      updated = File.stat!(mod_file)
+      assert {updated.size, updated.mtime} == {original.size, original.mtime}
 
       third = CompletionLoader.load(opts)
       assert third.from_cache == false
       assert third.fingerprint != first.fingerprint
-      assert Enum.any?(third.items, &(&1.module == "alpha" and &1.name == "second_pred"))
+      assert Enum.any?(third.items, &(&1.module == "alpha" and &1.name == "other_pred"))
+      refute Enum.any?(third.items, &(&1.module == "alpha" and &1.name == "first_pred"))
+
+      new_response = CompletionLoader.encoded_response(opts)
+      assert new_response.from_cache
+      assert new_response.etag != old_response.etag
+      assert new_response.body =~ "other_pred"
+      refute new_response.body =~ "first_pred"
 
       # reload/1 はキャッシュを無視して再読込し、続く load/1 はキャッシュヒットする
       reloaded = CompletionLoader.reload(opts)

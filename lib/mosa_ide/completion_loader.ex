@@ -15,7 +15,9 @@ defmodule MosaIde.CompletionLoader do
   """
 
   alias MosaIde.{CompletionCatalog, MosaBin, PrologLexer}
+  require PrologLexer
 
+  @max_arity CompletionCatalog.max_arity()
   @default_max_files 128
   @default_max_file_bytes 524_288
   @max_tokens_to_scan 8_192
@@ -41,8 +43,8 @@ defmodule MosaIde.CompletionLoader do
   @doc """
   補完辞書を読み込み、静的カタログと動的抽出結果を統合した結果を返します。
 
-  有効なキャッシュが存在し、探索ディレクトリおよび配下ファイルのフィンガープリントが
-  一致する場合はファイル再解析を省略し、`from_cache: true` でキャッシュ済み結果を返します。
+  読み取り上限内のファイル内容を毎回照合し、フィンガープリントが一致する場合は
+  再解析を省略して `from_cache: true` でキャッシュ済み結果を返します。
 
   ## オプション
   - `:cache` - キャッシュの利用有無（既定 `true`）
@@ -90,7 +92,7 @@ defmodule MosaIde.CompletionLoader do
   @doc """
   補完辞書のエンコード済み JSON ボディと SHA-256 `ETag`（ダブルクォート付き）を返します。
 
-  キャッシュヒット時は JSON 再エンコードおよびハッシュ再計算を行わず、
+  キャッシュヒット時は JSON 再エンコードおよび `ETag` の再計算を行わず、
   キャッシュ済みのボディと `ETag` をそのまま返します。
   """
   @spec encoded_response(keyword()) :: %{
@@ -171,7 +173,8 @@ defmodule MosaIde.CompletionLoader do
       normalize_positive_int(Keyword.get(opts, :max_file_bytes), @default_max_file_bytes)
 
     %{mosa_bin: mosa_bin, library_dirs: library_dirs} = discover_library_dirs(opts)
-    fingerprint = compute_fingerprint(mosa_bin, library_dirs, max_files, max_file_bytes)
+    snapshot = read_library_dirs(library_dirs, max_files, max_file_bytes)
+    fingerprint = compute_fingerprint(mosa_bin, snapshot, max_files, max_file_bytes)
 
     existing_cached = if use_cache?, do: fetch_raw_cache(cache_id), else: nil
 
@@ -180,9 +183,7 @@ defmodule MosaIde.CompletionLoader do
         %{cached_bundle | result: %{cached_bundle.result | from_cache: true}}
 
       :miss ->
-        result =
-          extract_and_merge(mosa_bin, library_dirs, max_files, max_file_bytes, fingerprint)
-
+        result = extract_and_merge(mosa_bin, snapshot, fingerprint)
         new_bundle = build_cache_bundle(fingerprint, result)
 
         if use_cache? and not same_cached_bundle?(existing_cached, new_bundle) do
@@ -193,8 +194,8 @@ defmodule MosaIde.CompletionLoader do
     end
   rescue
     _error ->
-      fallback = static_fallback_result(nil, [])
-      build_cache_bundle(fallback.fingerprint, fallback)
+      fingerprint = compute_fingerprint(nil, [], @default_max_files, @default_max_file_bytes)
+      build_cache_bundle(fingerprint, extract_and_merge(nil, [], fingerprint))
   end
 
   defp fetch_raw_cache(cache_id) do
@@ -249,13 +250,22 @@ defmodule MosaIde.CompletionLoader do
 
   defp cache_key(cache_id), do: {__MODULE__, :cache, cache_id}
 
-  defp extract_and_merge(mosa_bin, [], _max_files, _max_file_bytes, fingerprint) do
-    static_fallback_result(mosa_bin, [], fingerprint)
-  end
+  defp extract_and_merge(mosa_bin, snapshot, fingerprint) do
+    initial_state = %{
+      dynamic_entries: [],
+      loaded_files: [],
+      skipped_files: [],
+      overflow_files_count: 0,
+      seen_modules: MapSet.new()
+    }
 
-  defp extract_and_merge(mosa_bin, library_dirs, max_files, max_file_bytes, fingerprint) do
-    {dynamic_entries, loaded_files, skipped_files, overflow_files_count} =
-      collect_from_library_dirs(library_dirs, max_files, max_file_bytes)
+    state =
+      Enum.reduce(snapshot, initial_state, fn {_dir, files, overflow}, acc ->
+        acc = %{acc | overflow_files_count: acc.overflow_files_count + overflow}
+        Enum.reduce(files, acc, &process_pl_candidate/2)
+      end)
+
+    dynamic_entries = Enum.reverse(state.dynamic_entries)
 
     {source, items} =
       if dynamic_entries == [] do
@@ -267,97 +277,55 @@ defmodule MosaIde.CompletionLoader do
     %{
       source: source,
       items: items,
-      library_dirs: library_dirs,
+      library_dirs: Enum.map(snapshot, &elem(&1, 0)),
       mosa_bin: mosa_bin,
-      loaded_files: loaded_files,
-      skipped_files: skipped_files,
-      overflow_files_count: overflow_files_count,
+      loaded_files: Enum.reverse(state.loaded_files),
+      skipped_files: Enum.reverse(state.skipped_files),
+      overflow_files_count: state.overflow_files_count,
       fingerprint: fingerprint,
       from_cache: false
     }
   end
 
-  defp static_fallback_result(mosa_bin, library_dirs, fingerprint \\ nil) do
-    fp =
-      fingerprint ||
-        compute_fingerprint(mosa_bin, library_dirs, @default_max_files, @default_max_file_bytes)
+  # 照合後に再度ファイルを開くと、途中の上書きでハッシュと解析内容がずれるため、
+  # 同じ読み取り結果を両方に使う。ファイル本文はキャッシュには保存しない。
+  defp read_library_dirs(library_dirs, max_files, max_file_bytes) do
+    {snapshot, _remaining} =
+      Enum.map_reduce(library_dirs, max_files, fn dir, remaining ->
+        case list_sorted_pl_files(dir) do
+          {:ok, filenames} ->
+            {taken, overflow} = Enum.split(filenames, remaining)
+            files = Enum.map(taken, &read_pl_candidate(dir, &1, max_file_bytes))
+            {{dir, files, length(overflow)}, remaining - length(taken)}
 
-    %{
-      source: :static,
-      items: CompletionCatalog.static_entries(),
-      library_dirs: library_dirs,
-      mosa_bin: mosa_bin,
-      loaded_files: [],
-      skipped_files: [],
-      overflow_files_count: 0,
-      fingerprint: fp,
-      from_cache: false
-    }
-  end
-
-  defp collect_from_library_dirs(library_dirs, max_files, max_file_bytes) do
-    initial_state = %{
-      remaining_files: max_files,
-      dynamic_entries: [],
-      loaded_files: [],
-      skipped_files: [],
-      overflow_files_count: 0,
-      seen_modules: MapSet.new()
-    }
-
-    final_state =
-      Enum.reduce(library_dirs, initial_state, fn dir, acc ->
-        collect_from_dir(dir, max_file_bytes, acc)
+          {:error, _reason} ->
+            {{dir, [], 0}, remaining}
+        end
       end)
 
-    {
-      Enum.reverse(final_state.dynamic_entries),
-      Enum.reverse(final_state.loaded_files),
-      Enum.reverse(final_state.skipped_files),
-      final_state.overflow_files_count
-    }
+    snapshot
   end
 
-  defp collect_from_dir(dir, max_file_bytes, acc) do
-    case list_sorted_pl_files(dir) do
-      {:ok, filenames} ->
-        # max_files 超過分はフルパスを skipped_files へ無制限に積まず、件数のみ集計する
-        {to_process, overflow} = Enum.split(filenames, acc.remaining_files)
+  defp read_pl_candidate(dir, filename, max_file_bytes) do
+    candidate = Path.join(dir, filename)
 
-        state_after_process =
-          Enum.reduce(to_process, acc, fn filename, state ->
-            candidate = Path.join(dir, filename)
-            process_pl_candidate(candidate, dir, max_file_bytes, state)
-          end)
+    result =
+      with {:ok, real_file} <- resolve_safe_pl_file(candidate, dir),
+           {:ok, content} <- read_bounded_file(real_file, max_file_bytes) do
+        {:ok, real_file, content}
+      end
 
-        %{
-          state_after_process
-          | overflow_files_count: state_after_process.overflow_files_count + length(overflow)
-        }
-
-      {:error, _reason} ->
-        acc
-    end
+    {candidate, result}
   end
 
-  defp process_pl_candidate(candidate, real_root, max_file_bytes, state) do
-    with {:ok, real_file} <- resolve_safe_pl_file(candidate, real_root),
-         {:ok, content} <- read_bounded_file(real_file, max_file_bytes),
+  defp process_pl_candidate({candidate, result}, state) do
+    with {:ok, real_file, content} <- result,
          {:ok, parsed} <- parse_module_source(content) do
-      next_state = %{
-        state
-        | remaining_files: state.remaining_files - 1,
-          loaded_files: [real_file | state.loaded_files]
-      }
-
+      next_state = %{state | loaded_files: [real_file | state.loaded_files]}
       add_parsed_module_entries(next_state, parsed)
     else
       _error_or_nomatch ->
-        %{
-          state
-          | remaining_files: max(state.remaining_files - 1, 0),
-            skipped_files: [candidate | state.skipped_files]
-        }
+        %{state | skipped_files: [candidate | state.skipped_files]}
     end
   end
 
@@ -462,64 +430,21 @@ defmodule MosaIde.CompletionLoader do
     end
   end
 
-  defp compute_fingerprint(mosa_bin, library_dirs, max_files, max_file_bytes) do
-    # 大量ファイル配置時に lstat/stat が無制限に走らないよう、読み込み上限 max_files 件までに制限する
-    {dir_digests_rev, _remaining} =
-      Enum.reduce(library_dirs, {[], max_files}, fn dir, {acc, remaining} ->
-        {entries_meta, next_remaining} =
-          case list_sorted_pl_files(dir) do
-            {:ok, files} ->
-              taken = Enum.take(files, remaining)
-              meta = Enum.map(taken, &pl_entry_fingerprint_data(dir, &1))
-              overflow = length(files) - length(taken)
-              {{meta, overflow}, max(remaining - length(taken), 0)}
-
-            {:error, reason} ->
-              {{:error, reason}, remaining}
-          end
-
-        {[{dir, entries_meta} | acc], next_remaining}
-      end)
-
-    dir_digests = Enum.reverse(dir_digests_rev)
-
+  defp compute_fingerprint(mosa_bin, snapshot, max_files, max_file_bytes) do
     payload = %{
       version: CompletionCatalog.catalog_version(),
       mosa_bin: mosa_bin,
       max_files: max_files,
       max_file_bytes: max_file_bytes,
-      dirs: dir_digests
+      dirs: snapshot
     }
 
-    :crypto.hash(:sha256, :erlang.term_to_binary(payload))
+    # 大きなファイル本文を連結したバイナリを別途作らず、順にハッシュへ渡す。
+    payload
+    |> :erlang.term_to_iovec()
+    |> Enum.reduce(:crypto.hash_init(:sha256), &:crypto.hash_update(&2, &1))
+    |> :crypto.hash_final()
     |> Base.encode16(case: :lower)
-  end
-
-  defp pl_entry_fingerprint_data(dir, filename) do
-    candidate = Path.join(dir, filename)
-
-    lstat_info =
-      case File.lstat(candidate) do
-        {:ok, %File.Stat{type: type, size: size, mtime: mtime}} -> {type, size, mtime}
-        {:error, reason} -> {:error, reason}
-      end
-
-    real_info =
-      case MosaBin.resolve_real_path(candidate) do
-        {:ok, real_path} ->
-          case File.stat(real_path) do
-            {:ok, %File.Stat{type: type, size: size, mtime: mtime}} ->
-              {real_path, type, size, mtime}
-
-            {:error, reason} ->
-              {real_path, :error, reason}
-          end
-
-        :error ->
-          :broken
-      end
-
-    {filename, lstat_info, real_info}
   end
 
   defp normalize_positive_int(val, _default) when is_integer(val) and val > 0, do: val
@@ -689,7 +614,7 @@ defmodule MosaIde.CompletionLoader do
 
   # 空白・改行（全角空白 U+3000 を含む）
   defp do_tokenize_sentence(<<c::utf8, rest::binary>>, acc, budget)
-       when c in [?\s, ?\t, ?\n, ?\r, 0x3000] do
+       when PrologLexer.is_layout_char(c) do
     do_tokenize_sentence(rest, acc, budget)
   end
 
@@ -1028,11 +953,12 @@ defmodule MosaIde.CompletionLoader do
     end
   end
 
-  defp take_export_arity([{:graphic, "/"}, {:int, arity} | rest]) when arity >= 0 do
+  defp take_export_arity([{:graphic, "/"}, {:int, arity} | rest]) when arity in 0..@max_arity do
     {:ok, :export, arity, rest}
   end
 
-  defp take_export_arity([{:graphic, "//"}, {:int, arity} | rest]) when arity >= 0 do
+  defp take_export_arity([{:graphic, "//"}, {:int, arity} | rest])
+       when arity >= 0 and arity + 2 <= @max_arity do
     {:ok, :dcg_export, arity, rest}
   end
 

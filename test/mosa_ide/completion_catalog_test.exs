@@ -464,6 +464,19 @@ defmodule MosaIde.CompletionCatalogTest do
   end
 
   describe "normalize_entry/1 と merge/2" do
+    test "引用済みアトムには Prolog のエスケープの後にスニペットの制御文字処理を施す" do
+      assert {:ok, entry} =
+               CompletionCatalog.normalize_entry(%{
+                 kind: :stdlib,
+                 module: "custom",
+                 name: "a\\b$}",
+                 arity: 0
+               })
+
+      assert entry.signature == "'a\\\\b$}'"
+      assert entry.snippet == "'a\\\\\\\\b\\$\\}'"
+    end
+
     test "normalize_entry/1 が必須項目を正規化し不正入力を :error にする" do
       assert {:ok, entry} =
                CompletionCatalog.normalize_entry(%{

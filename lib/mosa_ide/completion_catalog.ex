@@ -13,6 +13,7 @@ defmodule MosaIde.CompletionCatalog do
     @moduledoc false
 
     @supported_kinds [:builtin, :control, :directive, :arithmetic, :stdlib, :library]
+    @max_arity 1024
 
     @kind_strings %{
       "builtin" => :builtin,
@@ -35,6 +36,9 @@ defmodule MosaIde.CompletionCatalog do
     @spec supported_kinds() :: [atom()]
     def supported_kinds, do: @supported_kinds
 
+    @spec max_arity() :: pos_integer()
+    def max_arity, do: @max_arity
+
     @spec entry_key(map()) :: {atom(), String.t() | nil, String.t(), non_neg_integer() | nil}
     def entry_key(entry) do
       {entry.kind, entry.module, entry.name, entry.arity}
@@ -56,7 +60,7 @@ defmodule MosaIde.CompletionCatalog do
     end
 
     def build_signature(name, arity, arg_names)
-        when is_binary(name) and is_integer(arity) and arity > 0 do
+        when is_binary(name) and arity in 1..@max_arity do
       args = resolve_arg_names(arity, arg_names)
       "#{name}(#{Enum.join(args, ", ")})"
     end
@@ -68,7 +72,7 @@ defmodule MosaIde.CompletionCatalog do
     end
 
     def build_snippet(name, arity, arg_names)
-        when is_binary(name) and is_integer(arity) and arity > 0 do
+        when is_binary(name) and arity in 1..@max_arity do
       args = resolve_arg_names(arity, arg_names)
 
       placeholders =
@@ -224,7 +228,7 @@ defmodule MosaIde.CompletionCatalog do
 
     defp validate_base_entry(raw) when is_map(raw) do
       with {:ok, kind} <- normalize_kind(fetch_field(raw, :kind, "kind")),
-           {:ok, name} <- normalize_required_name(fetch_field(raw, :name, "name")),
+           {:ok, name} <- normalize_required_name(kind, fetch_field(raw, :name, "name")),
            {:ok, arity} <- normalize_arity(kind, fetch_field(raw, :arity, "arity")),
            {:ok, module} <- normalize_module(kind, name, fetch_field(raw, :module, "module")),
            {:ok, arg_names} <- normalize_arg_names(fetch_field(raw, :arg_names, "arg_names")),
@@ -259,19 +263,23 @@ defmodule MosaIde.CompletionCatalog do
     defp fill_defaults(entry) do
       arg_names = Map.get(entry, :arg_names)
 
+      # 検索・重複排除には元の名前を使い、表示・挿入用には Prolog のアトム表記を復元する。
+      insert_name =
+        if entry.kind in [:stdlib, :library], do: prolog_atom(entry.name), else: entry.name
+
       indicator =
-        pick_non_blank(entry.indicator, build_indicator(entry.name, entry.arity, entry.kind))
+        pick_non_blank(entry.indicator, build_indicator(insert_name, entry.arity, entry.kind))
 
       signature =
         pick_non_blank(
           entry.signature,
-          default_signature(entry.kind, entry.name, entry.arity, arg_names)
+          default_signature(entry.kind, insert_name, entry.arity, arg_names)
         )
 
       snippet =
         pick_non_blank(
           entry.snippet,
-          default_snippet(entry.kind, entry.name, entry.arity, arg_names)
+          default_snippet(entry.kind, insert_name, entry.arity, arg_names)
         )
 
       detail = pick_non_blank(entry.detail, default_detail(entry.kind, entry.module))
@@ -348,22 +356,21 @@ defmodule MosaIde.CompletionCatalog do
 
     defp normalize_kind(_other), do: :error
 
-    defp normalize_required_name({:ok, value}) when is_binary(value) do
-      if valid_utf8_no_nul?(value) do
-        trimmed = String.trim(value)
-        if trimmed == "", do: :error, else: {:ok, trimmed}
+    defp normalize_required_name(kind, {:ok, value}) when is_binary(value) do
+      if valid_utf8_no_nul?(value) and not blank_string?(value) do
+        if kind in [:stdlib, :library], do: {:ok, value}, else: {:ok, String.trim(value)}
       else
         :error
       end
     end
 
-    defp normalize_required_name(_other), do: :error
+    defp normalize_required_name(_kind, _other), do: :error
 
     defp normalize_arity(:library, :error), do: {:ok, nil}
     defp normalize_arity(:library, {:ok, nil}), do: {:ok, nil}
     defp normalize_arity(:library, _other), do: :error
 
-    defp normalize_arity(_kind, {:ok, arity}) when is_integer(arity) and arity >= 0 do
+    defp normalize_arity(_kind, {:ok, arity}) when arity in 0..@max_arity do
       {:ok, arity}
     end
 
@@ -378,7 +385,7 @@ defmodule MosaIde.CompletionCatalog do
 
         cond do
           trimmed == "" -> {:ok, name}
-          trimmed == name -> {:ok, name}
+          module == name or trimmed == name -> {:ok, name}
           true -> :error
         end
       else
@@ -388,16 +395,7 @@ defmodule MosaIde.CompletionCatalog do
 
     defp normalize_module(:library, _name, _other), do: :error
 
-    defp normalize_module(:stdlib, _name, {:ok, module}) when is_binary(module) do
-      if valid_utf8_no_nul?(module) do
-        trimmed = String.trim(module)
-        if trimmed == "", do: :error, else: {:ok, trimmed}
-      else
-        :error
-      end
-    end
-
-    defp normalize_module(:stdlib, _name, _other), do: :error
+    defp normalize_module(:stdlib, _name, field), do: normalize_required_name(:stdlib, field)
 
     defp normalize_module(_kind, _name, :error), do: {:ok, nil}
     defp normalize_module(_kind, _name, {:ok, nil}), do: {:ok, nil}
@@ -460,6 +458,24 @@ defmodule MosaIde.CompletionCatalog do
     defp resolve_arg_names(arity, _arg_names), do: default_arg_names(arity)
 
     defp default_arg_names(arity), do: Enum.map(1..arity, &"Arg#{&1}")
+
+    defp prolog_atom(name) do
+      if name in ["!", ";"] or
+           Regex.match?(~r/\A[\p{Ll}\p{Lo}\p{Lm}\p{Nl}][\p{L}\p{Nl}\p{Mn}\p{Mc}_0-9]*\z/u, name) or
+           (name != "." and not String.starts_with?(name, "/*") and
+              Enum.all?(String.to_charlist(name), &MosaIde.PrologLexer.graphic_char?/1)) do
+        name
+      else
+        escaped =
+          Regex.replace(~r/['\\\x00-\x1F\x7F-\x9F]/u, name, fn
+            "'" -> "''"
+            "\\" -> "\\\\"
+            <<c::utf8>> -> "\\x#{Integer.to_string(c, 16)}\\"
+          end)
+
+        "'#{escaped}'"
+      end
+    end
 
     defp default_signature(:library, name, _arity, _arg_names), do: "library(#{name})"
 
@@ -2997,6 +3013,10 @@ defmodule MosaIde.CompletionCatalog do
   """
   @spec catalog_version() :: String.t()
   def catalog_version, do: @catalog_version
+
+  @doc "mosa の max_arity フラグに合わせた補完候補のアリティ上限です。"
+  @spec max_arity() :: pos_integer()
+  def max_arity, do: Internal.max_arity()
 
   @doc """
   サポートされている補完エントリ種別（`kind`）の一覧を返します。

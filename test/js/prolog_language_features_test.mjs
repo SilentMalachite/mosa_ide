@@ -4,6 +4,9 @@ import assert from "node:assert/strict"
 import {
   DEFAULT_LANGUAGE_ID,
   attachPrologCompletion,
+  buildCompletionItems,
+  detectCompletionContext,
+  extractUserDefinedPredicates,
   initPrologCompletion,
   isPrologIdentCodePoint,
   resetCompletionState,
@@ -365,6 +368,101 @@ test("コメント・クォート内の識別子および区切り記号では�
     extractPredicateTargetAtPosition(model, { lineNumber: 3, column: 58 }),
     null
   )
+})
+
+test("演算子直後の lists:member は空白がなくても同名のローカル述語と区別する", () => {
+  for (const start of ["run :- ", "run:-", "run:-true->", "run:- \\+", "run:-/* comment */"]) {
+    const beforeCursor = start + "lists:mem"
+    assert.deepEqual(detectCompletionContext(beforeCursor, beforeCursor), {
+      type: "module_qualified",
+      moduleName: "lists",
+      prefix: "mem",
+    })
+
+    const code = "member(_, _) :- fail.\n" + start + "lists:member(1, [1])."
+    const model = createMockModel(code)
+    const position = { lineNumber: 2, column: beforeCursor.length + 1 }
+    const target = extractPredicateTargetAtPosition(model, position)
+    const hover = resolveHoverItems({
+      target,
+      catalogItems: SAMPLE_CATALOG,
+      userDefinitions: extractUserPredicateDefinitions(code),
+    })
+    assert.deepEqual(hover.map(item => item.module), ["lists"])
+    assert.deepEqual(findDefinitionsAtPosition(model, position), [])
+  }
+})
+
+test("引数の閉じ忘れは文末で打ち切り、次の節の閉じ括弧を取り込まない", () => {
+  const code = [
+    "broken(a.",
+    "next(X).",
+    ").",
+    "valid(1.5, 0'. , '. ', /* . */ X =.. [a]).",
+  ].join("\n")
+  for (const extract of [extractUserDefinedPredicates, extractUserPredicateDefinitions]) {
+    assert.deepEqual(extract(code).map(item => item.indicator), ["next/1", "valid/4"])
+  }
+})
+
+test("空白やコメントを挟んだモジュール修飾も補完・ホバー・定義ジャンプで区別する", () => {
+  for (const qualifier of ["lists : ", "lists /* module */:/* goal */", "lists : % goal\n  "]) {
+    const start = "member(_, _) :- fail.\nrun :- " + qualifier
+    assert.deepEqual(detectCompletionContext(start, start.split("\n").at(-1)), {
+      type: "module_qualified", moduleName: "lists", prefix: "",
+    })
+    const text = start + "mem"
+    const lines = text.split("\n")
+    const position = { lineNumber: lines.length, column: lines.at(-1).length }
+    const model = createMockModel(text + "ber(1, [1]).")
+    assert.deepEqual(detectCompletionContext(text, lines.at(-1)), {
+      type: "module_qualified", moduleName: "lists", prefix: "mem",
+    })
+    assert.equal(extractPredicateTargetAtPosition(model, position).moduleName, "lists")
+    const module = extractPredicateTargetAtPosition(model, { lineNumber: 2, column: 9 })
+    assert.equal(module.contextKind, "module_prefix")
+    assert.deepEqual(findDefinitionsAtPosition(model, position), [])
+  }
+  const symbolic = "mod /* module */:/* goal */\\+"
+  assert.deepEqual(detectCompletionContext(symbolic, symbolic), {
+    type: "module_qualified", moduleName: "mod", prefix: "\\+",
+  })
+  const goal = extractPredicateTargetAtPosition(createMockModel(symbolic + "(fail)."), {
+    lineNumber: 1, column: symbolic.length,
+  })
+  assert.equal(goal.name, "\\+")
+  assert.equal(goal.moduleName, "mod")
+  assert.deepEqual(detectCompletionContext("mod : % goal\n =", " ="), {
+    type: "module_qualified", moduleName: "mod", prefix: "=",
+  })
+  for (const text of [
+    "run :- /* lists : */ mem",
+    "run :- M : mem",
+    "run :- lists :- mem",
+    "run :- 0'a : mem",
+    "run :- 0': mem",
+  ]) {
+    assert.equal(detectCompletionContext(text, text).type, "general")
+  }
+})
+
+test("括弧の直前で標準ライブラリの引用アトムを補完しても引用符を落とさない", () => {
+  const { monaco } = createMockMonaco()
+  const catalogItems = [
+    { name: "a-b", signature: "'a-b'(Arg1)", arity: 1, snippet: "'a-b'(${1:Arg1})" },
+    { name: "a(b'c", signature: "'a(b''c'(Arg1)", arity: 1, snippet: "'a(b''c'(${1:Arg1})" },
+    { name: "+", signature: "'+'(Arg1)", arity: 1, snippet: "'+'(${1:Arg1})" },
+    { name: "Upper case", signature: "'Upper case'", arity: 0, snippet: "'Upper case'" },
+    { name: "\\+", signature: "\\+(Goal)", arity: 1, snippet: "\\\\+(${1:Goal})" },
+  ].map(item => ({ ...item, kind: "stdlib", module: "custom" }))
+  const context = { type: "module_qualified", moduleName: "custom" }
+  const items = buildCompletionItems({ catalogItems, monaco, context, charAfterCursor: "(" })
+  assert.deepEqual(items.map(item => item.insertText), [
+    "'a-b'", "'a(b''c'", "'+'", "'Upper case'", "\\+",
+  ])
+  assert.ok(items.every(item => item.insertTextRules === undefined))
+  const snippets = buildCompletionItems({ catalogItems, monaco, context })
+  assert.deepEqual(snippets.map(item => item.insertText), catalogItems.map(item => item.snippet))
 })
 
 test("HoverProvider が辞書キャッシュと WeakMap 解析を共有し、アリティ一致・日本語ユーザー述語・isTrusted: false を返すこと", async () => {

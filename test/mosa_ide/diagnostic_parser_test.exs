@@ -254,6 +254,22 @@ defmodule MosaIde.DiagnosticParserTest do
   end
 
   describe "parse_test_result/2" do
+    test "失敗したゴール中の文字列を行番号と誤認せず、失敗一覧は保持する" do
+      stderr = """
+      main.pl: write('line 3'),fail
+      main.pl: write('4行目'),fail
+      main.pl: warning('line 5')
+      main.pl: syntax error at line 6, column 2: missing period
+      """
+
+      result = TestRunner.parse_output(1, "", stderr)
+
+      assert result.failure_count == 4
+
+      assert [%{source: :test, severity: :error, line: 6, column: 2}] =
+               DiagnosticParser.parse_test_result(result)
+    end
+
     test "failures と unmatched_stderr から対象ファイルの行・列診断を抽出し、行情報のない失敗や合格時は空にする" do
       assert DiagnosticParser.parse_test_result(%{status: :passed, failures: []}) == []
 
@@ -293,6 +309,22 @@ defmodule MosaIde.DiagnosticParserTest do
   end
 
   describe "parse_build_result/2" do
+    test "一般メッセージ内の行番号を除外し、位置や警告で始まる診断は保持する" do
+      stderr = """
+      main.pl: processing line 3
+      main.pl: 読み込み中: 4行目を処理しました
+      main.pl: line 5, column 3: unexpected token
+      main.pl: 警告：6行目 2列目 未使用変数 X
+      """
+
+      result = Builder.parse_output(1, "", stderr)
+
+      assert [
+               %{source: :build, severity: :error, line: 5, column: 3},
+               %{source: :build, severity: :warning, line: 6, column: 2}
+             ] = DiagnosticParser.parse_build_result(result)
+    end
+
     test "diagnostics から main.pl のみ抽出し mosac 本体エラーを除外する" do
       assert DiagnosticParser.parse_build_result(%{status: :succeeded, diagnostics: []}) == []
 
