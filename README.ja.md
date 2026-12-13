@@ -3,6 +3,8 @@
 [English](README.md) | [日本語](README.ja.md)
 
 [![CI](https://github.com/SilentMalachite/mosa_ide/actions/workflows/ci.yml/badge.svg)](https://github.com/SilentMalachite/mosa_ide/actions/workflows/ci.yml)
+[![Elixir](https://img.shields.io/badge/Elixir-1.18+-4B275F?logo=elixir&logoColor=white)](https://elixir-lang.org/)
+[![Phoenix LiveView](https://img.shields.io/badge/Phoenix-LiveView-FD4F00?logo=phoenixframework&logoColor=white)](https://www.phoenixframework.org/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 [Mosa Prolog](https://github.com/SilentMalachite/mosa-prolog)（ISO/IEC 13211-1 準拠の Prolog 処理系）をバックエンドエンジンとして利用する、Phoenix / LiveView 製の **ローカル環境専用 Web IDE** です。データベースを使用しない軽量な構成で、ローカルの `mosa` バイナリを用いた快適なコード編集とクエリ実行を提供します。

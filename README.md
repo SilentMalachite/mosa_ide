@@ -3,6 +3,8 @@
 [English](README.md) | [日本語](README.ja.md)
 
 [![CI](https://github.com/SilentMalachite/mosa_ide/actions/workflows/ci.yml/badge.svg)](https://github.com/SilentMalachite/mosa_ide/actions/workflows/ci.yml)
+[![Elixir](https://img.shields.io/badge/Elixir-1.18+-4B275F?logo=elixir&logoColor=white)](https://elixir-lang.org/)
+[![Phoenix LiveView](https://img.shields.io/badge/Phoenix-LiveView-FD4F00?logo=phoenixframework&logoColor=white)](https://www.phoenixframework.org/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 A **local-only Web IDE** built with Phoenix and LiveView for [Mosa Prolog](https://github.com/SilentMalachite/mosa-prolog) (an ISO/IEC 13211-1 compliant Prolog implementation). It runs without a database and provides a responsive browser-based editing and query execution environment backed by a local `mosa` binary.
